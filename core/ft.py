@@ -17,13 +17,13 @@ def create_model(paths):
     model = WhisperForConditionalGeneration.from_pretrained(
         paths['MODEL_PATH'],
         quantization_config=BitsAndBytesConfig(load_in_8bit=True),
+        device_map = 'auto',
     )
     model.config.forced_decoder_ids = None
     model.config.suppress_tokens = []
     model = prepare_model_for_kbit_training(model)
     # Lora配置
-    config = LoraConfig(r=32, lora_alpha=64, target_modules=["q_proj", "v_proj", "fc1", "fc2"], lora_dropout=0.05,
-                        bias="none")
+    config = LoraConfig(r=32, lora_alpha=64, target_modules=["q_proj", "v_proj"], lora_dropout=0.05, bias="none")
     model = get_peft_model(model, config)
     model.print_trainable_parameters()
 
@@ -80,9 +80,9 @@ def create_trainer(model, processor, common_voice, paths, data_collator):
         output_dir=paths['MODEL_OUT_DIR'],  # 设置模型输出目录，可以根据需要更改
         logging_dir=paths['TENSORBOARD_LOGDIR'],  # 设置日志目录
         logging_steps=1,  # 每一步记录一次日志
-        num_train_epochs=2,  # 训练10个epoch
-        per_device_train_batch_size=10,  # 每个设备的训练批次大小为128
-        gradient_accumulation_steps=1,  # 每次减少2倍的batch size，增加2倍
+        num_train_epochs=10,  # 训练10个epoch
+        per_device_train_batch_size=100,  # 每个设备的训练批次大小为128
+        gradient_accumulation_steps=2,  # 每次减少2倍的batch size，增加2倍
         # per_device_eval_batch_size=64, # 每个设备的评估批次大小为64
         # eval_accumulation_steps=2, # 每两个step评估一次
         learning_rate=3e-4,  # 学习率为3e-4

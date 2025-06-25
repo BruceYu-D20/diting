@@ -7,6 +7,14 @@ import datacsv_check
 '''
 将音频文件处理为datasets.features.Audio
 规则看README.md的2.3和2.4章节
+
+change_audio2array.data_rootpath 是基础路径
+代码会根据语言拼接change_audio2array.data_rootpath/launguage
+change_audio2array.data_rootpath/launguage下会有audio_date1_date2.csv，代码会取data1到date2之间的日期文件夹
+change_audio2array.data_rootpath/launguage/date1
+....
+change_audio2array.data_rootpath/launguage/date2
+都会被读取出来
 '''
 
 def load_data(config, load_script_path):
@@ -19,6 +27,10 @@ def load_data(config, load_script_path):
             # 拼接数据路径
             data_path = os.path.join(data_rootpath, locale)
             save_path = locale_config['save_path']
+            print(f'load脚本位置：{load_script_path}')
+            print(f'数据位置 data_path：{data_path}')
+            print(f'存储位置 save_path：{save_path}')
+            print(f'语言 locale：{locale}')
             print(data_path, save_path)
             user_ds = load_dataset(f'{load_script_path}',
                                    trust_remote_code=True,

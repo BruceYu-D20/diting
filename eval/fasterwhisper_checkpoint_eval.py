@@ -9,20 +9,23 @@ from util.utils import *
 import time
 import torch
 import numpy as np
+from collections import deque
 
 '''
 微调后生成的faster-whisper模型
 用于评估训练后模型的错误率
 '''
 
-def process_checkpoint(checkpoint_dir, paths: dict, log_file: str, eval_config, data_type: str):
+def process_checkpoint(gpu_id: int, checkpoint_dir, paths: dict, log_file: str, eval_config, data_type: str):
     """
     每个进程执行的函数，处理一个 checkpoint_dir
     """
+    print(f'gpu_id: {gpu_id} checkpoint_dir: {checkpoint_dir}')
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)  # 限制进程到指定 GPU
     CT2_MERGE_MODEL_SAVEPATH = paths['CT2_MERGE_MODEL_SAVEPATH']
     model_path = os.path.join(CT2_MERGE_MODEL_SAVEPATH, checkpoint_dir)
     print(f"Processing model: {model_path}")
-
+    
     if data_type == 'array':
         data_path = eval_config.get("array_data_path")
     else:
@@ -49,10 +52,10 @@ def process_checkpoint(checkpoint_dir, paths: dict, log_file: str, eval_config, 
         local_files_only=True)
 
     batched_model = BatchedInferencePipeline(model=model)
-
+    
+    error_times = 0
     # 逐个推理
     for step, sample in enumerate(tqdm(test_ds)):
-        print(sample, type(sample['audio']['array']))
         if data_type == 'array':
             audio = sample['audio']['array'].astype(np.float32)
             # audio = torch.tensor(sample['audio']['array'], dtype=torch.float32)
@@ -64,8 +67,6 @@ def process_checkpoint(checkpoint_dir, paths: dict, log_file: str, eval_config, 
             else:
                 language = None
 
-            print(f'language: {language}')
-            print(f'audio: {audio}')
             segments, info = batched_model.transcribe(
                 audio = audio,
                 language=language,
@@ -75,7 +76,6 @@ def process_checkpoint(checkpoint_dir, paths: dict, log_file: str, eval_config, 
                 vad_filter=True,
                 temperature=0.8,
                 chunk_length=16,
-                hallucination_silence_threshold=2,
                 repetition_penalty=2,
             )
             prediction_with_ad = "".join(segment.text for segment in segments)
@@ -87,10 +87,9 @@ def process_checkpoint(checkpoint_dir, paths: dict, log_file: str, eval_config, 
             references_remove_ad.append(reference_remove_ad)
             predictions_with_ad.append(prediction_with_ad)
             references_with_ad.append(reference_with_ad)
-
-            print(prediction_remove_ad, reference_remove_ad, prediction_with_ad, reference_with_ad)
         except Exception as e:
-            print(e)
+            error_times += 1
+    print(f'error_times: {error_times}')
 
     # 测评
     metric_wer = evaluate.load(os.path.join(paths['METRICS_PATH'], "wer"))
@@ -117,7 +116,9 @@ def main(model_id=None, data_type='array'):
 
     # 读取eval.yaml文件
     eval_config = read_yaml(config_path)
-    num_process = eval_config.get("num_process")
+    num_process_pergpu = eval_config.get("num_process_pergpu")  # 每个gpu上可以执行的进程数量： num_process_pergpu: 4
+    gpus = eval_config.get("gpus").split(',')  #可用gpu的id，例如 gpus: "1,2,3,4"
+    gpu_count = len(gpus)
 
     # 取转换后的模型地址
     paths: dict = path_with_datesuffix(model_id)
@@ -134,12 +135,29 @@ def main(model_id=None, data_type='array'):
     # 获取所有的 checkpoint_dir
     tasks = [(checkpoint_dir, paths, log_file, eval_config, data_type) for checkpoint_dir in os.listdir(CT2_MERGE_MODEL_SAVEPATH)]
 
-    # 创建进程池，启动多个进程
-    with Pool(processes=num_process) as pool:  # 这里的 processes 参数可以根据你的 CPU 核心数进行调整
-        # 向进程池分发任务
-        results = pool.starmap(process_checkpoint, tasks)
-    pool.close()
-    pool.join()
+    gpu_queues = {gpu_id: deque() for gpu_id in gpus}
+    for i, task in enumerate(tasks):
+        gpu_id = gpus[i % gpu_count]
+        gpu_queues[gpu_id].append((gpu_id, *task))
+
+    # 为每个GPU创建一个线程池
+    pools = {}
+    results = []
+    for gpu_id in gpu_queues:
+        task_4_gpu = list(gpu_queues[gpu_id])
+        pools[gpu_id] = Pool(processes=num_process_pergpu)
+        pools[gpu_id].starmap_async(process_checkpoint, task_4_gpu, callback=results.extend)
+    
+    for gpuid, pool in pools.items():
+        pool.close()
+        pool.join()
+
+    # # 创建进程池，启动多个进程
+    # with Pool(processes=num_process) as pool:  # 这里的 processes 参数可以根据你的 CPU 核心数进行调整
+    #     # 向进程池分发任务
+    #     results = pool.starmap(process_checkpoint, gpu_tasks)
+    # pool.close()
+    # pool.join()
 
     # 计算所有线程返回结果的平均值
     total_remove_wer = sum(result[0] for result in results) / len(results)

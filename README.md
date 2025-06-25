@@ -122,7 +122,11 @@ text： 语音对应的文本内容
 | /data/audio/origin/en/20240103/ar_audio_4_1.wav | this is peppa pig                          |
 | ...                                             | ...                                        |
 
-**注意：CSV文件不加表头，默认第一列为path，第二列为text**
+**注意：**
+
+**CSV文件不加表头，默认第一列为path，第二列为text**
+
+**文本用\t分隔开**
 
 #### 2.3.5 语音文件存放和数据csv填写规则约束
 
@@ -254,7 +258,7 @@ cd /data/diting
 export PYTHONPATH=/data/diting
 ```
 
-4. 执行微调过程
+4. 执行微调、合并、转换的过程
 
 ```shell
 python diting.py --run ft
@@ -262,7 +266,7 @@ python diting.py --run ft
 
 参数解释：
 
---run ft：执行微调过程
+--run ft：ft参数会统一执行参数微调、模型合并、ct2转换过程
 
 **说明：步骤4.执行微调过程的分解执行步骤如下。此处的3步，在前序步骤执行完成的情况下，希望单独执行后续步骤，可通过以下命令实现**
 
@@ -429,14 +433,17 @@ eval/eval.yaml
 - 解释
 
 ```yaml
-num_process: 4
-faster_whisper: /data/models/faster-whisper
-array_data_path: /data/..
-audio_data_path: /data/
+gpus: "1,2,3,4"
+num_process_pergpu: 4
+faster_whisper: "/home/huggingface/models/faster-whisper"
+array_data_path: "/home/huggingface/datasets/common_voice_datasets/common-17_arsub"
+audio_data_path: "/home/huggingface/datasets/common_voice_datasets/common-17_arsub"
 split: test
 ```
 
-num_process：多进程执行验证，进程数
+gpus：用于执行验证的GPU id。注意：在容器内通过nvidia-smi查看id
+
+num_process_pergpu：单个GPU上执行的进程数
 
 faster_whisper：基座模型的位置，在验证基座模型时生效
 
@@ -453,33 +460,39 @@ split：取数据集的指定数据分区用于验证
 ```
 diting/
 ├── api
-│   └── data_process.py  					# 获取数据接口类
-├── core				 					# 2. 核心步骤文件夹：微调+合并+转换
-│   ├── ct2_whisper.py   					# - 步骤3：Ctranslate2转换模型主类
-│   ├── ft.py            					# - 步骤1：微调主类
-│   ├── merge_model.py   					# - 步骤2：合并模型参数主类
+│   └── data_process.py  					
+├── core				 					# 核心步骤文件夹：微调+合并+转换
+│   ├── ct2_whisper.py   					## - 步骤3：Ctranslate2转换模型主类
+│   ├── ft.py            					## - 步骤1：微调主类
+│   ├── merge_model.py   					## - 步骤2：合并模型参数主类
 │   ├── start_tensorboard.sh
 │   └── tensorboard_ui.service
 ├── data_process
-│   ├── load_data.py     					# 加载数据，将语音文件变成datasets.features.Audio的数据处理方法
-├── diting.py			 					# 1. 项目主入口
-├── eval				 					# 3. 验证代码文件夹
-│   ├── eval.yaml		 					# eval配置文件
-│   ├── fasterwhisper_checkpoint_eval_audio.py 
-│   ├── fasterwhisper_checkpoint_eval.py	# 验证微调后的模型
-│   ├── fasterwhisper_eval_audio.py
-│   └── fasterwhisper_eval.py				# 验证基座模型
-├── README.md								# 6. 帮助文档
-├── tools									# 4. 工具类
-│   ├── change_audio2array.py				# 将语音文件转成微调需要的数据类型
-│   ├── change_localpath2server.py		
-│   ├── datacsv_check.py					# 校验方法：检查数据准备的csv文件是否符合规范
-│   └── tool.yaml							# 工具类的配置文件
-└── util									# 5. 公共类
-    ├── common.py							# 微调代码的配置文件
-    ├── features.py
-    ├── logger.py
-    └── utils.py
+│   ├── load_data.py     					## 加载数据脚本，将语音文件变成datasets.features.Audio处理方法
+├── diting.py			 					# 项目主入口
+├── eval				 					# 验证代码文件夹
+│   ├── eval.yaml		 					## eval配置文件
+│   ├── fasterwhisper_checkpoint_eval.py	## 微调模型验证脚本
+│   └── fasterwhisper_eval.py				## 基座模型验证脚本
+├── README.md								# 帮助文档
+├── tools									# 工具类
+│   ├── change_audio2array.py				## 将语音文件转成微调需要的数据类型
+│   ├── change_localpath2server.py		    ## @deprecated
+│   ├── datacsv_check.py					## 校验方法：检查数据准备的csv文件是否符合规范
+│   └── tool.yaml							## 工具类的配置文件
+└── util									# 公共类
+│   ├── common.py							## 微调代码的配置文件
+│   ├── features.py
+│   ├── logger.py
+│   └── utils.py
+├── model_out                               # 输出模型文件夹，文件夹从上到下对应过程先后
+│   ├── ft_model							## 1. 微调的输出模型
+│   ├── merged_model                        ## 2. 合并输出模型
+│   ├── ct2_model                           ## 3. faster-whisper态模型
+├── log_dir                                 # 存储日志文件夹
+    ├── eval_dir							## 验证wer和cer的输出日志
+    ├── tensor_dir                          ## tensorboard日志
+
 ```
 
 ### 5.2 主要类的使用
@@ -673,4 +686,3 @@ V1.1：
 V1.2 :
 
 2025/2/7 适配faster-whisper 1.1.1版本
-

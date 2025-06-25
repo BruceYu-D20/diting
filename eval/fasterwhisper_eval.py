@@ -59,7 +59,7 @@ def asr_eval(ds, paths, data_type, model_path):
     model = WhisperModel(
         model_path,
         compute_type='float16',
-        num_workers=4,
+        # num_workers=4,
         device='cuda',
         local_files_only=True,
         )
@@ -77,13 +77,17 @@ def asr_eval(ds, paths, data_type, model_path):
             else:
                 language = None
             segments, info = batched_model.transcribe(
-                audio = audio,  # np.ndarray
+                audio = audio,
                 language=language,
-                task='transcribe',
                 beam_size=5,
-                batch_size=20,
-                initial_prompt=None,
+                batch_size=16,
+                word_timestamps=True,
+                vad_filter=True,
+                temperature=0.8,
+                chunk_length=16,
+                repetition_penalty=2,
             )
+
             prediction_with_ad = "".join(segment.text for segment in segments)
             reference_with_ad = sample['sentence']
             prediction = remove_arabic_diacritics(prediction_with_ad)

@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Union
 from torch.utils.tensorboard import SummaryWriter
 from transformers import TrainingArguments, TrainerState, TrainerControl, TrainerCallback
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
-
+from accelerate import Accelerator
 '''
 工具类：包含了data_collator和call_back
 '''
@@ -55,6 +55,26 @@ class SavePeftModelCallback(TrainerCallback):
 
         peft_model_path = os.path.join(checkpoint_folder, "adapter_model")
         kwargs["model"].save_pretrained(peft_model_path)
+
+        pytorch_model_path = os.path.join(checkpoint_folder, "pytorch_model.bin")
+        if os.path.exists(pytorch_model_path):
+            os.remove(pytorch_model_path)
+        return control
+
+class SavePeftModelCallback_mgpu(TrainerCallback):
+    def on_save(self, args, state, control, **kwargs):
+        from accelerate import Accelerator
+        accelerator = Accelerator()
+        # 解包 DDP 模型以获取原始模型
+        model = accelerator.unwrap_model(kwargs["model"])
+        checkpoint_folder = os.path.join(args.output_dir, f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}")
+        peft_model_path = os.path.join(checkpoint_folder, "adapter_model")
+        # 保存 PEFT 模型
+        # model.save_pretrained(peft_model_path)
+        accelerator.save_model(model, peft_model_path)
+        # accelerator.save_state
+        print(peft_model_path)
+
 
         pytorch_model_path = os.path.join(checkpoint_folder, "pytorch_model.bin")
         if os.path.exists(pytorch_model_path):
