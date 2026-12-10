@@ -271,6 +271,11 @@ def main():
 
     model, processor = load_model_and_processor(args, device, dtype)
     eos_token_id = processor.tokenizer.eos_token_id
+    decoder_prompt_length = 1 + len(processor.tokenizer.get_decoder_prompt_ids(
+        language=args.language,
+        task=args.task,
+        no_timestamps=True,
+    ))
 
     total_edit_distance = 0
     total_reference_chars = 0
@@ -294,10 +299,12 @@ def main():
                     language=args.language,
                     task=args.task,
                     no_timestamps=True,
+                    return_dict_in_generate=True,
                 )
             runtime = time.perf_counter() - started
 
-            generated_ids = generated[0].detach().cpu().tolist()
+            generated_ids = generated.sequences[0].detach().cpu().tolist()
+            generated_content_ids = generated_ids[decoder_prompt_length:]
             label_ids = [int(token_id) for token_id in sample["labels"] if token_id != -100]
             reference = processor.tokenizer.decode(label_ids, skip_special_tokens=True)
             prediction = processor.tokenizer.decode(generated_ids, skip_special_tokens=True)
@@ -307,8 +314,8 @@ def main():
             edit_distance = levenshtein_distance(reference, prediction)
             reference_length = len(reference)
             prediction_length = len(prediction)
-            generated_token_count = max(len(generated_ids) - 1, 0)
-            repetition = max_ngram_repetition(generated_ids, n=8)
+            generated_token_count = len(generated_content_ids)
+            repetition = max_ngram_repetition(generated_content_ids, n=8)
             sample_cer = edit_distance / max(reference_length, 1)
 
             record = {
