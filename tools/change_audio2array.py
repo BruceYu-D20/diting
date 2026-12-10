@@ -1,7 +1,5 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
-import yaml
-import os
 from util.utils import *
 from datasets import load_dataset, DownloadMode
 import datacsv_check
@@ -9,12 +7,15 @@ import datacsv_check
 '''
 将音频文件处理为datasets.features.Audio
 规则看README.md的2.3和2.4章节
-'''
 
-# def parse_toolconfig(config_path):
-#     with open(config_path, 'r') as file:
-#         config = yaml.safe_load(file)
-#     return config
+change_audio2array.data_rootpath 是基础路径
+代码会根据语言拼接change_audio2array.data_rootpath/launguage
+change_audio2array.data_rootpath/launguage下会有audio_date1_date2.csv，代码会取data1到date2之间的日期文件夹
+change_audio2array.data_rootpath/launguage/date1
+....
+change_audio2array.data_rootpath/launguage/date2
+都会被读取出来
+'''
 
 def load_data(config, load_script_path):
     data_rootpath = config['change_audio2array']['data_rootpath']
@@ -26,6 +27,10 @@ def load_data(config, load_script_path):
             # 拼接数据路径
             data_path = os.path.join(data_rootpath, locale)
             save_path = locale_config['save_path']
+            print(f'load脚本位置：{load_script_path}')
+            print(f'数据位置 data_path：{data_path}')
+            print(f'存储位置 save_path：{save_path}')
+            print(f'语言 locale：{locale}')
             print(data_path, save_path)
             user_ds = load_dataset(f'{load_script_path}',
                                    trust_remote_code=True,
@@ -33,6 +38,12 @@ def load_data(config, load_script_path):
                                    lauguage=locale,
                                    download_mode=DownloadMode.FORCE_REDOWNLOAD,
                                    )
+            # 拼接save_path路径，save_path/20240101
+            current_date = datetime.now().strftime('%Y%m%d')
+            save_path = os.path.join(save_path, current_date)
+            if not os.path.exists(save_path):
+                # 如果save_path不存在，先创建
+                os.makedirs(save_path)
             user_ds.save_to_disk(save_path)
 
 def main():
@@ -46,7 +57,7 @@ def main():
     # 加载tool.yaml
     config = read_yaml(config_path)
     # 验证tool.yaml文件合法性
-    valid_toolyaml(config_path)
+    valid_tool_config(config_path)
     # 验证csv文件的合法性
     datacsv_check.main(False, config)
     load_data(config, load_script_path)

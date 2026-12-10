@@ -53,6 +53,7 @@ class UserAudio(datasets.GeneratorBasedBuilder):
                                             "locale": lauguage, # 传入语言环境
                                         })
                 ]
+    
     def _generate_examples(self, path, locale):
         """
         遍历指定路径下的所有 CSV 文件，并逐行生成样本数据。
@@ -62,7 +63,7 @@ class UserAudio(datasets.GeneratorBasedBuilder):
         print(f'csv_files: {csv_files}')
         # 逐个文件进行解析
         for csv_file in csv_files:
-            df = pd.read_csv(csv_file, header=None)
+            df = pd.read_csv(csv_file, header=None, delimiter=',')
             # 遍历每一行
             for _, row in df.iterrows():
                 unique_id = str(uuid.uuid4()).replace('-', '')

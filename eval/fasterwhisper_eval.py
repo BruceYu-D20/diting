@@ -1,16 +1,13 @@
-import time
-
+#!/usr/bin/python
+# -*- coding: utf-8 -*-
 from faster_whisper import WhisperModel, BatchedInferencePipeline
 from util.utils import *
 import os
-from datasets import load_from_disk, load_dataset, DatasetDict
+from datasets import load_from_disk, DatasetDict
 from tqdm import tqdm
 import evaluate
-from pathlib import Path
-import re
 from multiprocessing import Pool
 import numpy as np
-import torch
 
 '''
 faster-whisper的基座模型eval
@@ -62,31 +59,35 @@ def asr_eval(ds, paths, data_type, model_path):
     model = WhisperModel(
         model_path,
         compute_type='float16',
-        num_workers=4,
+        # num_workers=4,
         device='cuda',
         local_files_only=True,
         )
 
-    batched_model = BatchedInferencePipeline(model=model, use_vad_model=True, chunk_length=20)
+    batched_model = BatchedInferencePipeline(model=model)
 
     for sample in tqdm(ds):
         if data_type == 'array':
-            audio = torch.tensor(sample['audio']['array'], dtype=torch.float32)
+            audio = sample['audio']['array'].astype(np.float32)
         else:
-            audio = sample['path']
+            audio = sample['audio']['path']
         try:
             if 'locale' in sample.keys():
                 language = sample['locale'] if sample['locale'] is not None else None
             else:
                 language = None
             segments, info = batched_model.transcribe(
-                audio = audio,  # np.ndarray
+                audio = audio,
                 language=language,
-                task='transcribe',
                 beam_size=5,
-                batch_size=20,
-                initial_prompt=None,
+                batch_size=16,
+                word_timestamps=True,
+                vad_filter=True,
+                temperature=0.8,
+                chunk_length=16,
+                repetition_penalty=2,
             )
+
             prediction_with_ad = "".join(segment.text for segment in segments)
             reference_with_ad = sample['sentence']
             prediction = remove_arabic_diacritics(prediction_with_ad)
@@ -128,8 +129,9 @@ def main(data_type='array'):
     # 获取所有的数据读写路径
     paths = path_with_datesuffix("0")
 
+    split = eval_config.get("split")
     # 加载数据集，把数据分成多分
-    test_ds = load_from_disk(data_path)['test']
+    test_ds = load_from_disk(data_path)[split]
     ds_split_idx = split_ds_to_pices(num_process, len(test_ds))
     splited_datasets = DatasetDict()
     for step, start_and_end in enumerate(zip(ds_split_idx[:-1], ds_split_idx[1:])):
@@ -153,9 +155,9 @@ def main(data_type='array'):
     total_cer_ad = sum(result[3] for result in results) / len(results)
 
     print(f"平均的 WER去标符: {total_wer} 平均的 CER去标符: {total_cer} 平均的 WER带标符: {total_wer_ad} 平均的 CER带标符: {total_cer_ad}\n")
-    if not os.path.exists(paths['LOGGING_DIR']):
-        os.makedirs(paths['LOGGING_DIR'])
-    log_file = os.path.join(paths['LOGGING_DIR'], f"eval_er_{start_time}.txt")
+    if not os.path.exists(paths['EVAL_LOGDIR']):
+        os.makedirs(paths['EVAL_LOGDIR'])
+    log_file = os.path.join(paths['EVAL_LOGDIR'], f"eval_er_{start_time}.txt")
     with open(log_file, "a") as f:
         f.write(f"平均的 WER去标符: {total_wer} 平均的 CER去标符: {total_cer} 平均的 WER带标符: {total_wer_ad} 平均的 CER带标符: {total_cer_ad}\n")
     print(f"{__file__}: 日志已保存到: {log_file}")

@@ -122,7 +122,11 @@ text： 语音对应的文本内容
 | /data/audio/origin/en/20240103/ar_audio_4_1.wav | this is peppa pig                          |
 | ...                                             | ...                                        |
 
-**注意：CSV文件不加表头，默认第一列为path，第二列为text**
+**注意：**
+
+**CSV文件不加表头，默认第一列为path，第二列为text**
+
+**文本用\t分隔开**
 
 #### 2.3.5 语音文件存放和数据csv填写规则约束
 
@@ -180,7 +184,7 @@ en ar zh he：语种文件夹，会和data_rootpath拼接，例如  D:/data/audi
 
 enable：本次处理中，是否有该语言的数据需要预处理。取值：[no, yes]。
 
-save_path：该语种处理完的文件存储路径
+save_path：该语种处理完的文件存储路径，最终存储路径是save_path/当天日期
 
 #### 2.4.2 执行数据处理操作
 
@@ -222,14 +226,6 @@ python tools/datacsv_check.py
 python tools/change_audio2array.py
 ```
 
-6. 验证
-
-```
-python tools/eval_audio2array.py
-```
-
-查看日志输出条数是否和原始文件数据条数相同
-
 ## 3. 微调
 
 ### 3.1 微调流程及对应功能脚本
@@ -262,7 +258,7 @@ cd /data/diting
 export PYTHONPATH=/data/diting
 ```
 
-4. 执行微调过程
+4. 执行微调、合并、转换的过程
 
 ```shell
 python diting.py --run ft
@@ -270,7 +266,7 @@ python diting.py --run ft
 
 参数解释：
 
---run ft：执行微调过程
+--run ft：ft参数会统一执行参数微调、模型合并、ct2转换过程
 
 **说明：步骤4.执行微调过程的分解执行步骤如下。此处的3步，在前序步骤执行完成的情况下，希望单独执行后续步骤，可通过以下命令实现**
 
@@ -304,14 +300,26 @@ python core/ct2_whisper.py
 
 ### 3.3 配置文件
 
- 配置文件是diting/util/common.py，配置参数意义如下
+ 配置文件是diting/core/core.yaml，配置参数意义如下
 
-| 名称         | 含义                  | 示例                                            |
-| ------------ | --------------------- | ----------------------------------------------- |
-| DATASET_PATH | 数据位置              | /data/huggingface/common_voice_17/ar            |
-| MODEL_PATH   | 模型位置              | /data/huggingface/model/openai-whisper-large-v3 |
-| METRICS_PATH | metrics函数文件夹位置 | /data/huggingface/metrics                       |
-| PROJECT_PATH | 项目位置              | /data/diting                                    |
+```yaml
+dataset_paths:
+  - name: "E:/huggingface/datasets/common_voice_datasets/mgb2_ar"
+  - split: ['train']
+  - name: "E:/huggingface/datasets/common_voice_datasets/common-17_ar"
+  - split: ['train', 'validation']
+model_path: "E:/huggingface/models/whisper-large"
+metrics_path: "E:/huggingface/metrics"
+project_path: "E:/code/diting"
+```
+
+dataset_paths: 配置数据源的路径，必须有成对的name和split。一对name、split代表一个数据源的名称和其对应的数据分片。
+
+model_path：openai-whisper的路径
+
+metrics_path：验证函数的路径
+
+project_path：项目路径
 
 ### 3.4 注意事项
 
@@ -425,13 +433,17 @@ eval/eval.yaml
 - 解释
 
 ```yaml
-num_process: 4
-faster_whisper: /data/models/faster-whisper
-array_data_path: /data/..
-audio_data_path: /data/
+gpus: "1,2,3,4"
+num_process_pergpu: 4
+faster_whisper: "/home/huggingface/models/faster-whisper"
+array_data_path: "/home/huggingface/datasets/common_voice_datasets/common-17_arsub"
+audio_data_path: "/home/huggingface/datasets/common_voice_datasets/common-17_arsub"
+split: test
 ```
 
-num_process：多进程执行验证，进程数
+gpus：用于执行验证的GPU id。注意：在容器内通过nvidia-smi查看id
+
+num_process_pergpu：单个GPU上执行的进程数
 
 faster_whisper：基座模型的位置，在验证基座模型时生效
 
@@ -439,35 +451,49 @@ array_data_path：验证数据的位置，必须包含Audio.array字段
 
 audio_data_path：验证数据的位置，必须包含path字段
 
+split：取数据集的指定数据分区用于验证
+
 ## 5. 项目结构及使用方法
 
 ### 5.1 项目目录说明
 
-项目名：diting
+```
+diting/
+├── api
+│   └── data_process.py  					
+├── core				 					# 核心步骤文件夹：微调+合并+转换
+│   ├── ct2_whisper.py   					## - 步骤3：Ctranslate2转换模型主类
+│   ├── ft.py            					## - 步骤1：微调主类
+│   ├── merge_model.py   					## - 步骤2：合并模型参数主类
+│   ├── start_tensorboard.sh
+│   └── tensorboard_ui.service
+├── data_process
+│   ├── load_data.py     					## 加载数据脚本，将语音文件变成datasets.features.Audio处理方法
+├── diting.py			 					# 项目主入口
+├── eval				 					# 验证代码文件夹
+│   ├── eval.yaml		 					## eval配置文件
+│   ├── fasterwhisper_checkpoint_eval.py	## 微调模型验证脚本
+│   └── fasterwhisper_eval.py				## 基座模型验证脚本
+├── README.md								# 帮助文档
+├── tools									# 工具类
+│   ├── change_audio2array.py				## 将语音文件转成微调需要的数据类型
+│   ├── change_localpath2server.py		    ## @deprecated
+│   ├── datacsv_check.py					## 校验方法：检查数据准备的csv文件是否符合规范
+│   └── tool.yaml							## 工具类的配置文件
+└── util									# 公共类
+│   ├── common.py							## 微调代码的配置文件
+│   ├── features.py
+│   ├── logger.py
+│   └── utils.py
+├── model_out                               # 输出模型文件夹，文件夹从上到下对应过程先后
+│   ├── ft_model							## 1. 微调的输出模型
+│   ├── merged_model                        ## 2. 合并输出模型
+│   ├── ct2_model                           ## 3. faster-whisper态模型
+├── log_dir                                 # 存储日志文件夹
+    ├── eval_dir							## 验证wer和cer的输出日志
+    ├── tensor_dir                          ## tensorboard日志
 
-接口目录：diting/api
-
-**核心脚本：diting/core**
-
-数据预处理：diting/data_process
-
-文档：diting/docs
-
-**验证：eval**
-
-测试代码：diting/test
-
-**工具类：tools**
-
-utils：核心代码的公共类
-
-日志：diting/log_dir
-
-微调输出模型参数：diting/model_out
-
-合并后的模型存储：diting/merged_model
-
-ctranslate后的模型：diting/ct2_model
+```
 
 ### 5.2 主要类的使用
 
@@ -642,3 +668,21 @@ m_165、m_330、m_495、m_660、m_825是5轮微调后的结果模型
 - 单条语音时长：建议每个语音文件的总时长在10s-20s左右，且是有效时长。太短的片段无法提供足够的信息，太长的片段会增加训练复杂度。合理的时长可以确保模型在处理长段落时的稳定性，同时避免内存和计算资源的过多消耗。
 - 语音完整性：保证每个语音文件中的语音是完整的句子，最大程度保证语义完整
 - 数据多样性：尽量覆盖 **不同的语言场景的语音**，**不同性别、不同年龄的人的语音**。数据量越多、场景越多的数据，越有利于模型的泛化能力。
+
+## 7. 版本日志
+
+V1.0：
+
+基础的微调、合并、转换功能；
+
+基础的验证脚本
+
+基础的工具脚本
+
+V1.1：
+
+要添加微调代码支持多个路径的配置
+
+V1.2 :
+
+2025/2/7 适配faster-whisper 1.1.1版本

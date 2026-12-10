@@ -1,8 +1,6 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 import os.path
-from datasets import load_from_disk, DatasetDict,concatenate_datasets
-from datasets import Audio
 import evaluate
 from transformers import BitsAndBytesConfig, WhisperProcessor, WhisperForConditionalGeneration, Seq2SeqTrainer
 from peft import prepare_model_for_kbit_training
@@ -11,19 +9,21 @@ from util.features import *
 from torch.utils.tensorboard import SummaryWriter
 from util.utils import path_with_datesuffix
 from transformers import Seq2SeqTrainingArguments
+import api.data_process as dp
+from data_process.ft_data_process import fetch_data_process
 
 def create_model(paths):
     # 创建模型+peft lora
     model = WhisperForConditionalGeneration.from_pretrained(
         paths['MODEL_PATH'],
         quantization_config=BitsAndBytesConfig(load_in_8bit=True),
+        device_map = 'auto',
     )
     model.config.forced_decoder_ids = None
     model.config.suppress_tokens = []
     model = prepare_model_for_kbit_training(model)
     # Lora配置
-    config = LoraConfig(r=32, lora_alpha=64, target_modules=["q_proj", "v_proj", "fc1", "fc2"], lora_dropout=0.05,
-                        bias="none")
+    config = LoraConfig(r=32, lora_alpha=64, target_modules=["q_proj", "v_proj"], lora_dropout=0.05, bias="none")
     model = get_peft_model(model, config)
     model.print_trainable_parameters()
 
@@ -40,13 +40,10 @@ def _prepare_dataset(batch, processor):
     batch["labels"] = processor.tokenizer(batch["sentence"]).input_ids
     return batch
 
-def prepare_data(paths, processor):
+def prepare_data(fetch_dp: dp, processor):
     # 数据集
-    ds = load_from_disk(paths['DATASET_PATH'])
-    common_voice = DatasetDict()
-    common_voice['train'] = concatenate_datasets([ds['train'], ds['validation']])
-    # common_voice['test'] = ds['test']
-    common_voice = common_voice.cast_column("audio", Audio(sampling_rate=16000))
+    # common_voice = ft_fetch_data()
+    common_voice = dp.fetch_ftdata(fetch_dp)
     common_voice = common_voice.map(
         lambda batch: _prepare_dataset(batch, processor),
         remove_columns=common_voice.column_names["train"],
@@ -76,7 +73,6 @@ def _compute_metrics(pred, processor, metric_wer, metric_cer):
     cer = 100 * metric_cer.compute(predictions=pred_str, references=label_str)
     return {"wer": wer, "cer": cer}
 
-
 def create_trainer(model, processor, common_voice, paths, data_collator):
     # log日志文件夹按时间存
     # 定义Seq2Seq训练参数
@@ -84,9 +80,9 @@ def create_trainer(model, processor, common_voice, paths, data_collator):
         output_dir=paths['MODEL_OUT_DIR'],  # 设置模型输出目录，可以根据需要更改
         logging_dir=paths['TENSORBOARD_LOGDIR'],  # 设置日志目录
         logging_steps=1,  # 每一步记录一次日志
-        num_train_epochs=5,  # 训练10个epoch
-        per_device_train_batch_size=150,  # 每个设备的训练批次大小为128
-        gradient_accumulation_steps=1,  # 每次减少2倍的batch size，增加2倍
+        num_train_epochs=10,  # 训练10个epoch
+        per_device_train_batch_size=100,  # 每个设备的训练批次大小为128
+        gradient_accumulation_steps=2,  # 每次减少2倍的batch size，增加2倍
         # per_device_eval_batch_size=64, # 每个设备的评估批次大小为64
         # eval_accumulation_steps=2, # 每两个step评估一次
         learning_rate=3e-4,  # 学习率为3e-4
@@ -139,10 +135,12 @@ def create_trainer(model, processor, common_voice, paths, data_collator):
     return trainer
 
 def main(paths: dict):
+    # 获取模型
     model, processor = create_model(paths)
-    train_datasets = prepare_data(paths, processor)
+    # 获取数据集，不同的继承类型，只需要更换fetch_data_process即可
+    dp_instance = fetch_data_process()
+    train_datasets = prepare_data(dp_instance, processor)
     data_collator = DataCollatorSpeechSeq2SeqWithPadding(processor=processor)
-    metric_wer, metric_cer = create_metrics_methods(paths)
     trainer = create_trainer(model, processor, train_datasets, paths, data_collator)
     trainer.train()
 

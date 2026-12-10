@@ -1,7 +1,6 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 import os.path
-from pathlib import Path
 from util.utils import *
 import glob
 import pandas as pd
@@ -128,10 +127,10 @@ def check_audiocsv(config):
                     sentence = row[1]
                     # 5. 检查csv中文件是否存在
                     if not os.path.exists(audio_path):
-                        raise FileNotFoundError(f"csv文件 '{csv_file}',{audio_path} 路径不存在")
+                        raise FileNotFoundError(f'csv文件 {csv_file},{audio_path} 路径不存在')
                     # 6. sentence不能为空
                     if sentence == '' or sentence == None or sentence == 'nan' or sentence.strip() == '':
-                        raise ValueError(f"csv文件 '{csv_file}': {audio_path}中sentence不能为空")
+                        raise ValueError(f"csv文件 '{csv_file}': {audio_path} 中sentence不能为空")
                     # 7. audio_path必须是文件
                     if not os.path.isfile(audio_path):
                         raise ValueError(f"csv文件 '{csv_file}': {audio_path}不是文件")
@@ -152,7 +151,7 @@ def main(check_yaml=True, config=None):
         config = read_yaml(config_path)
     # 验证配置文件合法性
     if check_yaml:
-        valid_toolyaml(config_path)
+        valid_tool_config(config_path)
     # 检验csv文件名的合法性
     check_audiocsv(config)
     print(f'语音数据csv文件校验合法')

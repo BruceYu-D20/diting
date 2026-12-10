@@ -1,0 +1,117 @@
+x-diting-image: &diting-image ${DITING_IMAGE:-ftenv:cuda128_fw121_devel}
+
+x-diting-environment: &diting-environment
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  HF_DATASETS_OFFLINE: "1"
+  TOKENIZERS_PARALLELISM: "false"
+  PYTHONPATH: /data1/diting
+
+x-diting-common: &diting-common
+  image: *diting-image
+  working_dir: /data1/diting
+  volumes:
+    - /data1/diting:/data1/diting
+    - /data1/asr_datasets:/data1/asr_datasets
+    - /data1/metrics:/data1/metrics
+    - /data1/whisper-model:/data1/whisper-model
+  environment: *diting-environment
+  security_opt:
+    - seccomp:unconfined
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - capabilities: [gpu]
+            count: all
+
+services:
+  train:
+    <<: *diting-common
+    cpuset: "0-31"
+    shm_size: "8gb"
+    environment:
+      <<: *diting-environment
+      OPENBLAS_NUM_THREADS: "16"
+      MKL_NUM_THREADS: "16"
+      OMP_NUM_THREADS: "16"
+      NUMEXPR_NUM_THREADS: "16"
+      KMP_BLOCKTIME: "0"
+      FT_LORA_R: ${FT_LORA_R:-32}
+      FT_LORA_ALPHA: ${FT_LORA_ALPHA:-32}
+      FT_LORA_DROPOUT: ${FT_LORA_DROPOUT:-0.05}
+      FT_LORA_TARGET_MODULES: ${FT_LORA_TARGET_MODULES:-q_proj,k_proj,v_proj,out_proj}
+      FT_LORA_EXCLUDE_MODULES: '${FT_LORA_EXCLUDE_MODULES-.*decoder\.layers\.\d+\.self_attn\..*}'
+      FT_LOAD_IN_8BIT: ${FT_LOAD_IN_8BIT:-true}
+      FT_FP16: ${FT_FP16:-true}
+      FT_NUM_TRAIN_EPOCHS: ${FT_NUM_TRAIN_EPOCHS:-6}
+      FT_TRAIN_BATCH_SIZE: ${FT_TRAIN_BATCH_SIZE:-16}
+      FT_GRADIENT_ACCUMULATION_STEPS: ${FT_GRADIENT_ACCUMULATION_STEPS:-12}
+      FT_TRAIN_LEARNING_RATE: ${FT_TRAIN_LEARNING_RATE:-6e-5}
+      FT_MAX_STEPS: ${FT_MAX_STEPS:--1}
+      FT_SAVE_STEPS: ${FT_SAVE_STEPS:-128}
+      FT_EVAL_STEPS: ${FT_EVAL_STEPS:-128}
+      FT_EVAL_BATCH_SIZE: ${FT_EVAL_BATCH_SIZE:-4}
+      FT_GENERATION_NUM_BEAMS: ${FT_GENERATION_NUM_BEAMS:-1}
+      FT_LANGUAGE: ${FT_LANGUAGE:-ar}
+      FT_LOGGING_STEPS: ${FT_LOGGING_STEPS:-10}
+      RESUME_FROM_CHECKPOINT: ${RESUME_FROM_CHECKPOINT:-}
+    command: >-
+      bash -lc 'source /home/conda/etc/profile.d/conda.sh && conda activate ftenv &&
+      resume_args="";
+      if [ -n "$$RESUME_FROM_CHECKPOINT" ]; then
+        resume_args="--resume_from_checkpoint $$RESUME_FROM_CHECKPOINT";
+      fi;
+      exec accelerate launch
+      --config_file accelerate_configs/accelerate_config.yaml
+      diting.py --run ft $$resume_args'
+    restart: "no"
+
+  tensorboard:
+    image: *diting-image
+    security_opt:
+      - seccomp:unconfined
+    volumes:
+      - /data1/diting/log_dir:/data1/diting/log_dir:ro
+    ports:
+      - "${TENSORBOARD_PORT:-6006}:6006"
+    command: >-
+      bash -lc 'source /home/conda/etc/profile.d/conda.sh && conda activate ftenv &&
+      exec tensorboard
+      --logdir=/data1/diting/log_dir/tensor_log
+      --host=0.0.0.0
+      --port=6006
+      --reload_interval=5
+      --reload_multifile=true'
+    restart: unless-stopped
+
+  postprocess:
+    <<: *diting-common
+    environment:
+      <<: *diting-environment
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      train:
+        condition: service_completed_successfully
+    command: >-
+      bash -lc 'source /home/conda/etc/profile.d/conda.sh && conda activate ftenv &&
+      exec python diting.py --run trans'
+    restart: "no"
+
+  eval:
+    <<: *diting-common
+    environment:
+      <<: *diting-environment
+      # 容器无 TTY 时 python stdout 为块缓冲，关闭缓冲以便 docker compose logs 实时看到进度
+      PYTHONUNBUFFERED: "1"
+      # 不能使用 ${MODEL_ID:?...}：Compose 会对整个文件做变量替换，导致启动 train 等其他服务时也报缺变量
+      MODEL_ID: ${MODEL_ID:-}
+    command: >-
+      bash -lc 'source /home/conda/etc/profile.d/conda.sh && conda activate ftenv &&
+      if [ -z "$$MODEL_ID" ]; then
+        echo "MODEL_ID 未设置，请使用 MODEL_ID=<model_id> docker compose up eval 启动" >&2;
+        exit 1;
+      fi;
+      exec python diting.py --run eval --model_id $$MODEL_ID'
+    restart: "no"
+
