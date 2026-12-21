@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from util.utils import remove_arabic_diacritics
+from util.utils import normalize_arabic_text
 
 '''
 Whisper 自由生成诊断套件。
@@ -308,8 +308,8 @@ def main():
             label_ids = [int(token_id) for token_id in sample["labels"] if token_id != -100]
             reference = processor.tokenizer.decode(label_ids, skip_special_tokens=True)
             prediction = processor.tokenizer.decode(generated_ids, skip_special_tokens=True)
-            reference = remove_arabic_diacritics(reference)
-            prediction = remove_arabic_diacritics(prediction)
+            reference = normalize_arabic_text(reference)
+            prediction = normalize_arabic_text(prediction)
 
             edit_distance = levenshtein_distance(reference, prediction)
             reference_length = len(reference)

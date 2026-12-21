@@ -1,171 +1,205 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
-from faster_whisper import WhisperModel, BatchedInferencePipeline
-from util.utils import *
-import os
-from datasets import load_from_disk, DatasetDict
+from datasets import load_dataset, load_from_disk
 from tqdm import tqdm
 import evaluate
+from faster_whisper import WhisperModel, BatchedInferencePipeline
 from multiprocessing import Pool
+import multiprocessing as mp
+from util.utils import *
+import time
 import numpy as np
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor,as_completed
+
+_current_file_name = os.path.basename(__file__)
+
+# 每处理多少条样本输出一次进度
+PROGRESS_INTERVAL = 100
 
 '''
-faster-whisper的基座模型eval
-用于比较和checkpoint模型的错误率。
-
-用audio.array字段进行训练
-不用在处理audio字段的path；
-需要提前把语音文件变成datasets.features.Audio格式；
+微调后生成的faster-whisper模型
+用于评估训练后模型的错误率
 '''
+def process_checkpoint(gpu_id: int, checkpoint_dir, paths: dict, log_file: str, eval_config, model_id: str):
+    # print(f'接收到的gpu {gpu_id}, checkpoint dir: {checkpoint_dir}')
+    # os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)  # 限制进程到指定 GPU
 
+    datapaths_eval_result = []
 
-
-'''
-将数据集分成n份，用于多进程处理
-'''
-def split_ds_to_pices(n: int, ds_len: int) -> list:
-    '''
-    将数据集分成n份
-    :param n: 份数
-    :param ds_len: 数据集长度
-    :return: 数据集在各split点的index
-    '''
-    # 计算每份的长度
-    length_of_each_part = ds_len // n
-    # 创建一个空列表来存储每份的最后一个元素的下标
-    pice_idx = [0]
-    # 遍历 al 来找到每份的最后一个元素的下标
-    for i in range(n):
-        # 计算每份的最后一个元素的下标
-        index = (i + 1) * length_of_each_part - 1
-        pice_idx.append(index)
-    # 如果 al 的长度不能被 n 整除，处理剩余的元素
-    if ds_len % n != 0:
-        pice_idx[-1] = ds_len - 1  # 最后一份的最后一个元素是 al 的最后一个元素
-    return pice_idx
-
-# 基座模型的eval方法
-def asr_eval(ds, paths, data_type, model_path):
-    # 存储预测结果和实际结果，用于cer计算
-    # 存储预测结果(去掉标符)
-    predictions = []
-    # 存储预测结果(保留标符)
-    predictions_with_ad = []
-    # 存储实际结果
-    references = []
-    references_with_ad = []
-
-    # 加载模型
+    if model_id == '0':
+        model_path = eval_config.get("faster_whisper")
+        print(f'Processing base model: gpu_id: {gpu_id}, Model path: {model_path}')
+    else:
+        """
+        每个进程执行的函数，处理一个 checkpoint_dir
+        """
+        CT2_MERGE_MODEL_SAVEPATH = paths['CT2_MERGE_MODEL_SAVEPATH']
+        model_path = os.path.join(CT2_MERGE_MODEL_SAVEPATH, checkpoint_dir)
+        
+    # 加载模型，使用batched_model进行推理
     model = WhisperModel(
         model_path,
-        compute_type='float16',
-        # num_workers=4,
+        compute_type='int8_float16',
+        num_workers=4,
         device='cuda',
-        local_files_only=True,
-        )
-
+        local_files_only=True)
+    print(f"{_current_file_name}: Processing ft model \n gpu_id: {gpu_id}, checkpoint_dir: {checkpoint_dir}, \
+          Model path {model_path},ct2 model device {model.model.device}, CT2 model compute type:{model.model.compute_type}", flush=True)
     batched_model = BatchedInferencePipeline(model=model)
 
-    for sample in tqdm(ds):
-        if data_type == 'array':
+    array_data_paths = eval_config.get("array_data_path")
+    for data_config in array_data_paths:
+        data_path = data_config.get("path")
+        data_split = data_config.get("split")
+
+        # 获取eval.yaml中array_data_path的值
+        test_ds = load_from_disk(data_path)[data_split]
+
+        # 存储预测结果和实际结果，用于cer计算
+        predictions_remove_ad = []
+        references_remove_ad = []
+        predictions_with_ad = []
+        references_with_ad = []
+        
+        error_times = 0
+        total = len(test_ds)
+        # 逐个推理
+        for step, sample in enumerate(tqdm(test_ds)):
+            # 容器内无 TTY 时进度条不便查看，按固定步数输出一行进度并立即刷出
+            if step % PROGRESS_INTERVAL == 0:
+                print(f'进度: gpu {gpu_id}, model {checkpoint_dir or "base"}, {step}/{total}', flush=True)
+
             audio = sample['audio']['array'].astype(np.float32)
-        else:
-            audio = sample['audio']['path']
-        try:
-            if 'locale' in sample.keys():
-                language = sample['locale'] if sample['locale'] is not None else None
-            else:
-                language = None
-            segments, info = batched_model.transcribe(
-                audio = audio,
-                language=language,
-                beam_size=5,
-                batch_size=16,
-                word_timestamps=True,
-                vad_filter=True,
-                temperature=0.8,
-                chunk_length=16,
-                repetition_penalty=2,
-            )
+            try:
+                if 'locale' in sample.keys():
+                    language = sample['locale'] if sample['locale'] is not None else None
+                else:
+                    language = None
 
-            prediction_with_ad = "".join(segment.text for segment in segments)
-            reference_with_ad = sample['sentence']
-            prediction = remove_arabic_diacritics(prediction_with_ad)
-            reference = remove_arabic_diacritics(reference_with_ad)
+                segments, info = batched_model.transcribe(
+                    audio = audio,
+                    language=language,
+                    beam_size=5,
+                    batch_size=16,
+                    word_timestamps=True,
+                    vad_filter=True,
+                    temperature=0.8,
+                    chunk_length=16,
+                    repetition_penalty=2,
+                )
+                prediction_with_ad = "".join(segment.text for segment in segments)
+                reference_with_ad = sample['sentence']
+                prediction_remove_ad = normalize_arabic_text(prediction_with_ad)
+                reference_remove_ad = normalize_arabic_text(reference_with_ad)
 
-            predictions_with_ad.append(prediction_with_ad)
-            references_with_ad.append(reference_with_ad)
-            predictions.append(prediction)
-            references.append(reference)
-        except Exception as e:
-            print(e)
-            continue
+                predictions_remove_ad.append(prediction_remove_ad)
+                references_remove_ad.append(reference_remove_ad)
+                predictions_with_ad.append(prediction_with_ad)
+                references_with_ad.append(reference_with_ad)
+            except Exception as e:
+                error_times += 1
+        print(f'进度: gpu {gpu_id}, model {checkpoint_dir or "base"}, {total}/{total} 完成, error_times: {error_times}', flush=True)
 
-    # 测评
-    metric_wer = evaluate.load(os.path.join(paths['METRICS_PATH'], "wer"))
-    metric_cer = evaluate.load(os.path.join(paths['METRICS_PATH'], "cer"))
-    wer = metric_wer.compute(predictions=predictions, references=references)
-    cer = metric_cer.compute(predictions=predictions, references=references)
-    wer_ad = metric_wer.compute(predictions=predictions_with_ad, references=references_with_ad)
-    cer_ad = metric_cer.compute(predictions=predictions_with_ad, references=references_with_ad)
-    return wer, cer, wer_ad, cer_ad
+        # 测评
+        metric_wer = evaluate.load(os.path.join(paths['METRICS_PATH'], "wer"))
+        metric_cer = evaluate.load(os.path.join(paths['METRICS_PATH'], "cer"))
+        wer_remove_ad = metric_wer.compute(predictions=predictions_remove_ad, references=references_remove_ad)
+        cer_remove_ad = metric_cer.compute(predictions=predictions_remove_ad, references=references_remove_ad)
+        wer_with_ad = metric_wer.compute(predictions=predictions_with_ad, references=references_with_ad)
+        cer_with_ad = metric_cer.compute(predictions=predictions_with_ad, references=references_with_ad)
 
-def main(data_type='array'):
+        output_info = f'DataPath: {data_path}, Split: {data_split}, Model {checkpoint_dir} -- WER去标符: {wer_remove_ad}, CER去标符: {cer_remove_ad} -- WER带标符: {wer_with_ad}, CER带标符: {cer_with_ad}'
+        print(output_info)
+        with open(log_file, "a") as f:
+            f.write(output_info + '\n') 
+        datapaths_eval_result.append(output_info)
+
+    return datapaths_eval_result
+
+def main(model_id=None):
+    mp.set_start_method("spawn", force=True)
+    print(f'model_id: {model_id}')
+    # 开始执行时间
     start_time = time.time()
     # 查看eval.yaml文件是否存在
     current_dir = os.path.dirname(os.path.abspath(__file__))
     config_path = os.path.join(current_dir, 'eval.yaml')
     if not os.path.exists(config_path):
-        # 检查配置文件是否存在
         raise FileNotFoundError(f"eval.yaml不存在：{config_path}")
+
+    # 读取eval.yaml文件
     eval_config = read_yaml(config_path)
-    if data_type == 'array':
-        data_path = eval_config.get("array_data_path")
+    num_process_pergpu = eval_config.get("num_process_pergpu")  # 每个gpu上可以执行的进程数量： num_process_pergpu: 4
+    gpus = eval_config.get("gpus").split(',')  #可用gpu的id，例如 gpus: "1,2,3,4"
+    gpu_count = len(gpus)
+
+    # 取转换后的模型地址
+    paths: dict = path_with_datesuffix(model_id)
+    CT2_MERGE_MODEL_SAVEPATH = paths['CT2_MERGE_MODEL_SAVEPATH']
+    # 获取日志文件夹，如果不存在就创建一个
+    eval_logdir = paths['EVAL_LOGDIR']
+    if not os.path.exists(eval_logdir):
+        os.makedirs(eval_logdir)
+    # 获取日志文件，如果存在就删除
+    log_file = os.path.join(eval_logdir, f"asr_cp_{model_id}_array.txt")
+    if os.path.exists(log_file) and os.path.isfile(log_file):
+        print(f'{__file__}：日志存在，已删除 {log_file}')
+        os.remove(log_file)
+    # 获取所有的 checkpoint_dir
+    if model_id == '0':
+        tasks = [('', paths, log_file, eval_config, model_id)]
     else:
-        data_path = eval_config.get("audio_data_path")
-    num_process = eval_config.get("num_process")
-    model_path = eval_config.get("faster_whisper")
+        tasks = [(checkpoint_dir, paths, log_file, eval_config, model_id) for checkpoint_dir in os.listdir(CT2_MERGE_MODEL_SAVEPATH)]
 
-    # 获取所有的数据读写路径
-    paths = path_with_datesuffix("0")
+    gpu_queues = {gpu_id: deque() for gpu_id in gpus}
+    for i, task in enumerate(tasks):
+        gpu_id = gpus[i % gpu_count]
+        gpu_queues[gpu_id].append((gpu_id, *task))
 
-    split = eval_config.get("split")
-    # 加载数据集，把数据分成多分
-    test_ds = load_from_disk(data_path)[split]
-    ds_split_idx = split_ds_to_pices(num_process, len(test_ds))
-    splited_datasets = DatasetDict()
-    for step, start_and_end in enumerate(zip(ds_split_idx[:-1], ds_split_idx[1:])):
-        '''
-        例如列表的值是[0,100,200,300,400]，会zip([0,100,200,300], [100,200,300,400])
-        zip的结果是[(0,100), (100,200), (200,300), (300,400)]
-        ds.select(range(0,100))就会抽取原数据集中下标0-100的数据
-        '''
-        splited_datasets[f'split_{step}'] = test_ds.select(range(start_and_end[0], start_and_end[1]))
-    data_pices = [(splited, paths, data_type, model_path) for splited in splited_datasets.values()]
+    results = []
+    executors = {}
+    futures = []
 
-    with Pool(processes=num_process) as pool:
-        results = pool.starmap(asr_eval, data_pices)
-    pool.close()
-    pool.join()
+    for gpu, task_list in gpu_queues.items():
+        # os.environ["CUDA_VISIBLE_DEVICES"]是主进程上设置，子进程会直接复制主进程的设置
+        # 例如此处os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)，
+        # gpu=1时，创建出的ProcessPoolExecutor会直接复制 主进程gpu=1的配置
+        # gpu=2时，创建出的ProcessPoolExecutor会直接复制 主进程gpu=2的配置
+        # 从而达到 将不同的task分配到不同gpu上的任务
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
+        executor = ProcessPoolExecutor(
+            max_workers=num_process_pergpu
+            )
+        executors[gpu] = executor
+        for args in task_list:
+            future = executor.submit(process_checkpoint, *args)
+            futures.append(future)
+    
+    for f in as_completed(futures):
+        results.append(f.result())
+
+    for ex in executors.values():
+        ex.shutdown()
+
+    # 打印所有线程返回结果
+    print("\n".join(s for each_checkpoint_rsts in results for s in each_checkpoint_rsts))
 
     # 计算所有线程返回结果的平均值
-    total_wer = sum(result[0] for result in results) / len(results)
-    total_cer = sum(result[1] for result in results) / len(results)
-    total_wer_ad = sum(result[2] for result in results) / len(results)
-    total_cer_ad = sum(result[3] for result in results) / len(results)
+    # total_remove_wer = sum(result[0] for result in results) / len(results)
+    # total_remove_cer = sum(result[1] for result in results) / len(results)
+    # total_wer_ad = sum(result[2] for result in results) / len(results)
+    # total_cer_ad = sum(result[3] for result in results) / len(results)
 
-    print(f"平均的 WER去标符: {total_wer} 平均的 CER去标符: {total_cer} 平均的 WER带标符: {total_wer_ad} 平均的 CER带标符: {total_cer_ad}\n")
-    if not os.path.exists(paths['EVAL_LOGDIR']):
-        os.makedirs(paths['EVAL_LOGDIR'])
-    log_file = os.path.join(paths['EVAL_LOGDIR'], f"eval_er_{start_time}.txt")
-    with open(log_file, "a") as f:
-        f.write(f"平均的 WER去标符: {total_wer} 平均的 CER去标符: {total_cer} 平均的 WER带标符: {total_wer_ad} 平均的 CER带标符: {total_cer_ad}\n")
-    print(f"{__file__}: 日志已保存到: {log_file}")
+    # print(f"平均的 WER去标符: {total_remove_wer} 平均的 CER去标符: {total_remove_cer} 平均的 WER带标符: {total_wer_ad} 平均的 CER带标符: {total_cer_ad}")
+    # with open(log_file, "a") as f:
+    #     f.write(f"平均的 WER去标符: {total_remove_wer} 平均的 CER去标符: {total_remove_cer} 平均的 WER带标符: {total_wer_ad} 平均的 CER带标符: {total_cer_ad}\n")
+    print(f'日志已保存到: {log_file}')
     # 结束执行时间
     end_time = time.time()
     print(f"执行时间: {end_time - start_time}秒")
-    pass
 
-if __name__ == '__main__':
-    data_type = 'array'
-    main(data_type)
+if __name__ == "__main__":
+    model_id = '0'
+    main(model_id)
+

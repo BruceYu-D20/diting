@@ -18,7 +18,7 @@ from datasets import load_from_disk
 from time import time
 from util.features import setup_logging
 from accelerate.utils import broadcast_object_list
-from util.utils import remove_arabic_diacritics
+from util.utils import normalize_arabic_text
 from util.utils import log_docker_compose
 
 device_map = {'': torch.cuda.current_device()}
@@ -142,8 +142,8 @@ def _compute_metrics(pred, processor, metric_wer, metric_cer):
     # label_str = processor.tokenizer.batch_decode(label_ids, skip_special_tokens=True, normalize=True)
     pred_str = processor.tokenizer.batch_decode(pred_ids, skip_special_tokens=True,)
     label_str = processor.tokenizer.batch_decode(label_ids, skip_special_tokens=True,)
-    pred_str = [remove_arabic_diacritics(text) for text in pred_str]
-    label_str = [remove_arabic_diacritics(text) for text in label_str]
+    pred_str = [normalize_arabic_text(text) for text in pred_str]
+    label_str = [normalize_arabic_text(text) for text in label_str]
     # wer
     wer = 1 * metric_wer.compute(predictions=pred_str, references=label_str)
     # cer

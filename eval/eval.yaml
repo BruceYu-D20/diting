@@ -1,6 +1,14 @@
-gpus: "1,2,3,4"
-num_process_pergpu: 4
-faster_whisper: "/home/huggingface/models/faster-whisper"
-array_data_path: "/home/huggingface/datasets/common_voice_datasets/common-17_arsub"
-audio_data_path: "/home/huggingface/datasets/common_voice_datasets/common-17_arsub"
-split: test
+gpus: "0,1,2,3"
+num_process_pergpu: 5
+faster_whisper: "/data1/whisper-model/dropbox-dashfaster-whisper-large-v3-turbo"
+array_data_path: 
+  - path: "/data1/asr_datasets/common_voice_21_random_811"
+    split: test
+  - path: "/data1/asr_datasets/fleurs-split"
+    split: test
+  - path: "/data1/asr_datasets/customer_0710_split"
+    split: test
+  - path: "/data1/asr_datasets/wanjuan_ar-split"
+    split: test
+  - path: "/data1/asr_datasets/kaggle_asr_mtc_test4_split"
+    split: test

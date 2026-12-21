@@ -1,27 +1,33 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
-from util.utils import *
-from tqdm import tqdm
+from util.utils import path_with_datesuffix
+import os
+import subprocess
 
-# 获取所有的数据读写路径
-def ctranslate_whisper(paths):
-    MERGE_MODEL_SAVEPATH = paths['MERGE_MODEL_SAVEPATH']
-    CT2_MERGE_MODEL_SAVEPATH = paths['CT2_MERGE_MODEL_SAVEPATH']
-
-    for step, checkpoint_dir in enumerate(tqdm(os.listdir(MERGE_MODEL_SAVEPATH))):
-        merge_model_savepath = os.path.join(MERGE_MODEL_SAVEPATH, checkpoint_dir)
-        ct2_merge_model_savepath = os.path.join(CT2_MERGE_MODEL_SAVEPATH, checkpoint_dir)
-        print(f'CTRANSFORM2 {step}: FROM | {merge_model_savepath}| ---> |{ct2_merge_model_savepath}')
-        #--low_cpu_mem_usage   Enable the flag low_cpu_mem_usage when loading the model with from_pretrained. (default: False)
-        # cover的时候指定--quantization float16 , peft加载的时候也要torch.floatx格式
-        # ct_cmd = f"ct2-transformers-converter --model {merge_model_savepath} --output_dir {ct2_merge_model_savepath} --quantization float16 --force --copy_files tokenizer.json preprocessor_config.json"
-        # 去掉--quantization float16，参看 https://github.com/SYSTRAN/faster-whisper/issues/1168
-        ct_cmd = f"ct2-transformers-converter --model {merge_model_savepath} --output_dir {ct2_merge_model_savepath} --force --copy_files tokenizer.json preprocessor_config.json"
-        os.system(ct_cmd)
-
+def ctranslate_whisper(paths, merge_model_savepath):
+    checkpoint_dir = os.path.basename(os.path.normpath(merge_model_savepath))
+    ct2_merge_model_savepath = os.path.join(paths['CT2_MERGE_MODEL_SAVEPATH'], checkpoint_dir)
+    os.makedirs(paths['CT2_MERGE_MODEL_SAVEPATH'], exist_ok=True)
+    print(f'CTRANSFORM2: FROM | {merge_model_savepath}| ---> |{ct2_merge_model_savepath}')
+    ct_cmd = [
+        'ct2-transformers-converter',
+        '--model', merge_model_savepath,
+        '--output_dir', ct2_merge_model_savepath,
+        '--force',
+        '--copy_files', 'tokenizer.json', 'preprocessor_config.json',
+    ]
+    subprocess.run(ct_cmd, check=True)
+    required_files = ['model.bin', 'config.json', 'tokenizer.json', 'preprocessor_config.json']
+    missing = [name for name in required_files if not os.path.isfile(os.path.join(ct2_merge_model_savepath, name))]
+    if missing:
+        raise RuntimeError(f"CT2转换输出不完整，缺少文件: {missing}")
+    return ct2_merge_model_savepath
 
 def main(paths: dict):
-    ctranslate_whisper(paths)
+    for checkpoint_dir in sorted(os.listdir(paths['MERGE_MODEL_SAVEPATH'])):
+        merge_model_savepath = os.path.join(paths['MERGE_MODEL_SAVEPATH'], checkpoint_dir)
+        if os.path.isdir(merge_model_savepath):
+            ctranslate_whisper(paths, merge_model_savepath)
 
 if __name__ == '__main__':
     paths = path_with_datesuffix()

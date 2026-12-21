@@ -1,8 +1,17 @@
 dataset_paths:
-#  - name: "/home/huggingface/datasets/common_voice_datasets/mgb2_ar"
-#  - split: ['train']
-  - name: "/home/huggingface/datasets/common_voice_datasets/common-17_arsub"
-  - split: ['train', 'validation']
-model_path: "/home/huggingface/models/whisper-large-v3-turbo"
-metrics_path: "/home/huggingface/metrics"
-project_path: "/home/diting"
+  - name: "/data1/asr_datasets/fleurs-split"
+    train_split: ['train']
+  - name: "/data1/asr_datasets/Casablanca"
+    train_split: ['train']
+  - name: "/data1/asr_datasets/common_voice_21_random_811"
+    train_split: ['train']
+    val_split: ['validation_subset']
+  - name: "/data1/asr_datasets/customer_0710_split"
+    train_split: ['train']
+  - name: "/data1/asr_datasets/kaggle_asr_mtc_test4_split"
+    train_split: ['train']
+  - name: "/data1/asr_datasets/wanjuan_ar-split"
+    train_split: ['train']
+model_path: "/data1/whisper-model/whisper-large-v3"
+metrics_path: "/data1/metrics"
+# project_path: "/data1/diting"

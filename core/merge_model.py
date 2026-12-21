@@ -1,6 +1,6 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
-from peft import PeftModel
+from peft import PeftModel, PeftConfig
 from transformers import WhisperForConditionalGeneration, WhisperTokenizer
 import os
 import shutil
@@ -50,25 +50,31 @@ def _merge_model(paths, checkpoint_abspath, save_abspath):
     )
     peft_model = PeftModel.from_pretrained(base_model, checkpoint_abspath)
     model = peft_model.merge_and_unload()
-
+    
     tokenizer = WhisperTokenizer.from_pretrained(paths['MODEL_PATH'])
     # 保存合并后的模型
     model.save_pretrained(save_abspath)
     tokenizer.save_pretrained(save_abspath)
 
-def merge_peft_model(paths: dict):
-    for step, peft_id in enumerate(tqdm(os.listdir(paths['MODEL_OUT_DIR']))):
-        checkpoint_abspath = os.path.join(paths['MODEL_OUT_DIR'], peft_id)
-        save_abspath = os.path.join(paths['MERGE_MODEL_SAVEPATH'], peft_id)
-        print(f'MERGE MODEL {step}: {checkpoint_abspath}| ---> |{save_abspath}')
-        _merge_model(paths, checkpoint_abspath, save_abspath)
-        _files_base_to_merge(paths, save_abspath)
+def merge_peft_model(paths: dict, checkpoint_abspath: str):
+    peft_id = os.path.basename(os.path.normpath(checkpoint_abspath))
+    save_abspath = os.path.join(paths['MERGE_MODEL_SAVEPATH'], peft_id)
+    print(f'MERGE MODEL: {checkpoint_abspath}| ---> |{save_abspath}')
+    if os.path.exists(save_abspath):
+        shutil.rmtree(save_abspath)
+    os.makedirs(paths['MERGE_MODEL_SAVEPATH'], exist_ok=True)
+    _merge_model(paths, checkpoint_abspath, save_abspath)
+    _files_base_to_merge(paths, save_abspath)
+    return save_abspath
 
 def main(paths: dict):
-    merge_peft_model(paths)
+    for peft_id in tqdm(sorted(os.listdir(paths['MODEL_OUT_DIR']))):
+        checkpoint_abspath = os.path.join(paths['MODEL_OUT_DIR'], peft_id)
+        if os.path.isdir(checkpoint_abspath):
+            merge_peft_model(paths, checkpoint_abspath)
 
 if __name__ == '__main__':
-    # 获取所有的数据读写路径
     paths = path_with_datesuffix()
     main(paths)
+
 

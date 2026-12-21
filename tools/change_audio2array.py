@@ -1,7 +1,7 @@
 #!/usr/bin/python
 # -*- coding: utf-8 -*-
 from util.utils import *
-from datasets import load_dataset, DownloadMode
+from datasets import load_dataset, DownloadMode, DatasetDict, concatenate_datasets
 import datacsv_check
 
 '''
@@ -16,7 +16,6 @@ change_audio2array.data_rootpath/launguage/date1
 change_audio2array.data_rootpath/launguage/date2
 都会被读取出来
 '''
-
 def load_data(config, load_script_path):
     data_rootpath = config['change_audio2array']['data_rootpath']
     for locale, locale_config in config['change_audio2array'].items():
@@ -27,24 +26,36 @@ def load_data(config, load_script_path):
             # 拼接数据路径
             data_path = os.path.join(data_rootpath, locale)
             save_path = locale_config['save_path']
+            if os.path.exists(save_path):
+                raise ValueError(f"save_path {save_path} already exists, please check it.")
             print(f'load脚本位置：{load_script_path}')
             print(f'数据位置 data_path：{data_path}')
             print(f'存储位置 save_path：{save_path}')
             print(f'语言 locale：{locale}')
-            print(data_path, save_path)
             user_ds = load_dataset(f'{load_script_path}',
                                    trust_remote_code=True,
                                    data_rootpath=data_path,
                                    lauguage=locale,
                                    download_mode=DownloadMode.FORCE_REDOWNLOAD,
                                    )
+            
+            # 1. 将datadict里的dataset取出
+            user_ds = concatenate_datasets(list(user_ds.values()))
+            
+            # 2. 切分数据集
+            train_test_split = user_ds.train_test_split(test_size=0.1, shuffle=True, seed=42)
+        
+            # 3. 创建 DatasetDict 对象
+            dataset_dict = DatasetDict({
+                'train': train_test_split['train'],
+                'test': train_test_split['test']
+            })
+            
             # 拼接save_path路径，save_path/20240101
-            current_date = datetime.now().strftime('%Y%m%d')
-            save_path = os.path.join(save_path, current_date)
             if not os.path.exists(save_path):
                 # 如果save_path不存在，先创建
                 os.makedirs(save_path)
-            user_ds.save_to_disk(save_path)
+            dataset_dict.save_to_disk(save_path)
 
 def main():
     # 获取配置文件路径

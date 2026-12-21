@@ -4,7 +4,7 @@ from datasets import load_from_disk, concatenate_datasets, DatasetDict, Audio
 from api.data_process import data_process
 from util.utils import (
     parse_core_config, _dir_sufix, check_exists_sign, create_sign_begin, format_print,
-    check_exists_dp_ready_flag, create_dp_ready_flag,
+    check_exists_dp_ready_flag, create_dp_ready_flag, normalize_arabic_text,
 )
 from transformers import WhisperProcessor
 import os
@@ -31,14 +31,16 @@ def _prepare_dataset(batch, processor, index):
         sampling_rate=audio["sampling_rate"]
     ).input_features[0]
 
+    sentence = normalize_arabic_text(batch["sentence"])
     processor.tokenizer.set_prefix_tokens(batch["locale"])
-    batch["labels"] = processor.tokenizer(batch["sentence"]).input_ids
+    batch["labels"] = processor.tokenizer(sentence).input_ids
 
     if index == 0:
         logger.info(
             "\n========== 第一条预处理样本 ==========\n"
             f"locale: {batch['locale']}\n"
             f"原始 sentence: {batch['sentence']}\n"
+            f"归一化 sentence: {sentence}\n"
             f"音频采样率: {audio['sampling_rate']}\n"
             f"音频采样点数: {len(audio['array'])}\n"
             f"input_features 形状: {len(batch['input_features'])} x "

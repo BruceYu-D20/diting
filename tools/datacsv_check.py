@@ -56,7 +56,7 @@ def check_audiocsv(config):
                 if len(dates) != 2:
                     raise ValueError(f"文件名 '{filename}' 没有包含正确的两个日期（yyyyMMdd格式）。")
 
-                # 3. 检查第一个日期是否小于第二个日期
+                # 3. 第二个日期必须大于等于第一个日期
                 date1_str, date2_str = dates
                 try:
                     date1 = datetime.strptime(date1_str, '%Y%m%d')
@@ -121,22 +121,26 @@ def check_audiocsv(config):
                 4. csv中第一列的文件路径，必须在日期范围文件夹内
                 5. 范围内文件夹的所有文件必须在csv中第一列的文件路径中
                 '''
-                audio_df = pd.read_csv(csv_file, header=None).fillna('')
-                for _, row in audio_df.iterrows():
-                    audio_path = row[0]
-                    sentence = row[1]
-                    # 5. 检查csv中文件是否存在
-                    if not os.path.exists(audio_path):
-                        raise FileNotFoundError(f'csv文件 {csv_file},{audio_path} 路径不存在')
-                    # 6. sentence不能为空
-                    if sentence == '' or sentence == None or sentence == 'nan' or sentence.strip() == '':
-                        raise ValueError(f"csv文件 '{csv_file}': {audio_path} 中sentence不能为空")
-                    # 7. audio_path必须是文件
-                    if not os.path.isfile(audio_path):
-                        raise ValueError(f"csv文件 '{csv_file}': {audio_path}不是文件")
-                    # 8. csv中的文件路径，必须在日期范围文件夹内
-                    if not audio_path in valid_paths:
-                        raise ValueError(f"csv文件 '{csv_file}': {audio_path}不在匹配的文件夹中")
+                audio_df = pd.read_csv(csv_file, header=None, delimiter='\t').fillna('')
+                for id, row in audio_df.iterrows():
+                    try:
+                        audio_path = row[0]
+                        sentence = row[1]
+                        # 5. 检查csv中文件是否存在
+                        if not os.path.exists(audio_path):
+                            raise FileNotFoundError(f'csv文件 {csv_file},{audio_path} 路径不存在')
+                        # 6. sentence不能为空
+                        if sentence == '' or sentence == None or sentence == 'nan' or sentence.strip() == '':
+                            raise ValueError(f"csv文件 '{csv_file}': {audio_path} 中sentence不能为空")
+                        # 7. audio_path必须是文件
+                        if not os.path.isfile(audio_path):
+                            raise ValueError(f"csv文件 '{csv_file}': {audio_path}不是文件")
+                        # 8. csv中的文件路径，必须在日期范围文件夹内
+                        if not audio_path in valid_paths:
+                            raise ValueError(f"csv文件 '{csv_file}': {audio_path}不在匹配的文件夹中")
+                    except Exception as e:
+                        print(f'error format transcription or audio_path in csv file {csv_file} at line {id+1}: error info: {row[0]}')
+                        raise e
                 csv_paths = set(audio_df[0].tolist())
                 for valid_path in valid_paths:
                     if valid_path not in csv_paths:

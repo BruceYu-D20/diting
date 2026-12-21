@@ -1,20 +1,63 @@
 
 
-## 1. 说明
+## 1. 准备
 
-本文档旨在说明微调流程、流程规范和操作命令。
+### 1.1 说明
 
-微调流程分为三个阶段：数据准备阶段、微调阶段、验证阶段。
+本文档旨在说明当前代码的微调流程、流程规范和操作命令。
+
+微调流程分为三个阶段：数据准备阶段、微调阶段、验证阶段。其中，微调阶段由 Docker Compose 中的 `train` 和 `postprocess` 两个一次性服务完成：
+
+1. `train`：读取 `core/core.yaml`，完成离线数据预处理和 LoRA 微调，按 step 保存 checkpoint。训练阶段不执行 eval。
+2. `postprocess`：仅在 `train` 成功退出后启动，只合并并转换训练成功状态记录的最终 checkpoint。
+3. 验证：由 Docker Compose 中的一次性服务 `eval` 执行（`--run eval`），待验证模型通过环境变量 `MODEL_ID` 传入。该服务不依赖 `train` 和 `postprocess`，可在任意阶段单独启动，不属于训练与后处理依赖链路。
 
 文档将对三个阶段的规范、操作方法、命令逐一解释。
+
+### 1.2 启用多显卡微调
+
+项目使用仓库内的 `accelerate_configs/accelerate_config.yaml`。`docker-compose.yaml` 启动训练时通过 `--config_file accelerate_configs/accelerate_config.yaml` 读取该文件，不需要执行交互式的 `accelerate config`，也不需要修改 `/root/.cache/huggingface/accelerate/default_config.yaml`。
+
+当前配置为：
+
+```yaml
+compute_environment: LOCAL_MACHINE
+debug: false
+distributed_type: MULTI_GPU
+downcast_bf16: 'no'
+enable_cpu_affinity: true
+gpu_ids: 0,1,2
+machine_rank: 0
+main_training_function: main
+mixed_precision: fp16
+num_machines: 1
+num_processes: 3
+rdzv_backend: static
+same_network: true
+tpu_env: []
+tpu_use_cluster: false
+tpu_use_sudo: false
+use_cpu: false
+```
+
+注意以下配置：
+
+- `gpu_ids`：填写容器内实际使用的 GPU ID，多个 ID 用逗号分隔。
+- `num_processes`：训练进程数，通常与使用的 GPU 数量一致。
+- `mixed_precision`：当前为 `fp16`，与训练参数中的 FP16 混合精度配置配合使用。
+- Docker Compose 不再通过 `--gpu_ids` 或 `--num_processes` 覆盖此文件；如需调整多卡配置，直接修改该 YAML。
 
 ## 2. 数据准备
 
 ### 2.1 数据格式要求
 
-微调中，要求数据是wav格式，且数据采样率是16_000。
+- 数据格式：wav
 
-尽量保证文件是单声道，之后在媒体中心里面也是会区分声道来翻译。
+- 数据采样率：16_000
+
+- 音频数据长度：**15s**左右的**“语义完整”**且**“整段话”**最佳
+
+- 数据质量：不要使用多人说话有语音重叠的音频
 
 ### 2.2 数据格式转换及采样率转换
 
@@ -22,11 +65,7 @@ pcm格式转wav：ffmpeg -ar 原始采样率 -f s16le -i 原始文件 -ar 16000 
 
 其他格式转wav：ffmpeg -i 原始文件 -ar 16000 -y 输出文件
 
-上面两步会封装成脚本，后续开发。
-
-验证功能会开发成脚本，脚本功能是验证是否所有语音文件都转成了wav，16_000，转换的条数是否和原始语音文件个数匹配。待开发
-
-### 2.3 数据存放
+### 2.3 数据存放目录规范
 
 数据以 **语种** 作为区别，存放在不同的语种文件夹下。
 
@@ -45,18 +84,18 @@ pcm格式转wav：ffmpeg -ar 原始采样率 -f s16le -i 原始文件 -ar 16000 
 
 | 目录                          | 作用                     |
 | ----------------------------- | ------------------------ |
-| /data/audio/origin/{language} | 存放待处理的原始语音文件 |
-| /data/audio/ft_audio/{date}   | 存放微调读取的语音格式   |
+| /data1/audio/origin/{language} | 存放待处理的原始语音文件 |
+| /data1/audio/ft_audio/{date}   | 存放微调读取的语音格式   |
 
 eg.
 
 **待处理的文件：**
 
-英语语音文件存放在 /data/audio/origin/en目录下；阿拉伯语存放在/data/audio/origin/ar目录下。
+英语语音文件存放在 /data1/audio/origin/en目录下；阿拉伯语存放在/data1/audio/origin/ar目录下。
 
 **微调的输入文件：**
 
-2025/01/01日处理的文件存放在/data/audio/ft_audio/20250101目录下
+2025/01/01日处理的文件存放在/data1/audio/ft_audio/20250101目录下
 
 #### 2.3.3 语音文件存放样例
 
@@ -68,7 +107,7 @@ eg.
 eg.
 
 ```
-/data/audio/origin
+/data1/audio/origin
 |--  ar
      |--  audio_20240101-20240103.csv
      |--  20240101
@@ -97,29 +136,33 @@ eg.
 
 对例子的说明：
 
-- /data/audio/origin/ar下20240101、20240102、20240108分别为3个批次的语音数据文件
+- /data1/audio/origin/ar下20240101、20240102、20240108分别为3个批次的语音数据文件
 
-- audio_20240101-20240103.csv会根据日期范围，处理20240101和20240102中的语音文件
+- audio_20240101_20240103.csv会根据日期范围，处理20240101和20240102中的语音文件
 
-  #### 2.3.4 数据CSV填写样例
+  #### 2.3.4 csv数据格式
+  
+- 分隔符：\t
 
-数据excel中有2个字段，分别为：语音文件的路径、语音对应的文本
+- 第一个字段：音频绝对路径
+
+- 第二个字段：转写文本
 
 eg.
 
-/data/audio/origin/en目录下，20240102、20240103目录中存放语音文件，audio_20240101-20240103.csv存放内容如下：
+/data1/audio/origin/en目录下，20240102、20240103目录中存放语音文件，audio_20240101_20240103.csv存放内容如下：
 
 path：语音文件在服务器上的绝对路径
 
 text： 语音对应的文本内容
 
-文件：audio_20240101-20240103.csv
+文件：audio_20240101_20240103.csv
 
 | path                                            | text                                       |
 | ----------------------------------------------- | ------------------------------------------ |
-| /data/audio/origin/en/20240102/ar_audio_3_1.wav | this is a script process original audio    |
-| /data/audio/origin/en/20240102/ar_audio_3_2.wav | jingle bell jingle bell jingle all the way |
-| /data/audio/origin/en/20240103/ar_audio_4_1.wav | this is peppa pig                          |
+| /data1/audio/origin/en/20240102/ar_audio_3_1.wav | this is a script process original audio    |
+| /data1/audio/origin/en/20240102/ar_audio_3_2.wav | jingle bell jingle bell jingle all the way |
+| /data1/audio/origin/en/20240103/ar_audio_4_1.wav | this is peppa pig                          |
 | ...                                             | ...                                        |
 
 **注意：**
@@ -132,210 +175,308 @@ text： 语音对应的文本内容
 
 脚本会对以下项目进行规则验证：
 
-- 数据csv文件必须以 **audio_** 开头。例如audio_20240101_20240103.csv
-- 数据csv文件必须包含两个日期，分别代表开始时间和结束时间，格式为yyyyMMdd，两个日期中间用_分隔，开始结束日期可以相同
-- 数据csv文件的第一个日期必须小于等于第二个日期。例如audio_20240101_20240101.csv和audio_20240101_20240103.csv都是合法文件名，但audio_20240103_20240101.csv不合法
-- 数据csv文件的两个日期区间，必须有可以匹配的日期数据文件夹。例如audio_20240101_20240103.csv可以匹配出20240101、20240102、20240103的语音文件夹
-- 数据csv文件的sentence字段，不能为空；不能为多个空格；不能为tab
-- 数据csv文件的path字段，path在服务器上必须存在且是一个文件
-- 数据csv文件的path字段，path必须在可以匹配的日期数据文件夹内
-- 可以匹配的日期数据文件夹内所有语音文件，必须在数据csv文件的path字段中
+- 数据 CSV 文件必须以 **audio_** 开头。例如 `audio_20240101_20240103.csv`。
+- 数据 CSV 文件必须包含两个日期，分别代表开始时间和结束时间，格式为 `yyyyMMdd`，两个日期中间用 `_` 分隔。开始日期和结束日期可以相同，但开始日期不能晚于结束日期。
+- 同一语种下不同 CSV 的日期范围不能重叠。
+- CSV 的日期区间必须有可以匹配的日期数据文件夹。例如 `audio_20240101_20240103.csv` 可以匹配 `20240101`、`20240102`、`20240103`。
+- 文本字段去除空白后不能为空。
+- 音频路径必须存在、必须是文件且为绝对路径，并位于 CSV 可以匹配的日期数据文件夹内。
+- 匹配日期文件夹内递归发现的全部文件都必须列入 CSV，不能只列出其中一部分。
+- `datacsv_check.py` 只检查 `tools/tool.yaml` 中 `enable: yes` 的语种；`change_audio2array.py` 执行前还会再次进行相同校验。
 
 ### 2.4 数据处理
 
-数据处理的目的是将2.2步骤处理的语音文件（wav格式、采样率=16_000），处理成微调时输入需要的datasets.features.Audio格式。
+数据处理的目的是将 2.2 步骤处理的语音文件（WAV、采样率 16,000 Hz）转换为微调所需的 `datasets.features.Audio` 数据。
 
-数据处理脚本位置位于：diting/tools/change_audio2array.py
+- CSV 校验脚本：`tools/datacsv_check.py`。
+- 数据转换脚本：`tools/change_audio2array.py`。
+- 实际数据加载与字段生成逻辑：`data_process/load_data.py`。
 
-数据处理验证脚本位置位于：diting/tools/eval_audio2array.py
+转换后的数据集包含 `id/path/audio/sentence/locale` 字段，文本会执行统一归一化（NFKC、去 tatweel、去 harakat、空白压缩）。各语种数据合并后，使用固定随机种子 42 按 90% `train`、10% `test` 划分，并保存到对应语种的 `save_path`。
 
-***重要：请查验下面两点事项后，再进行2.4.1的转换操作***
+***重要：请查验下面两点事项后，再进行 2.4.1 的转换操作***
 
-- ***数据已经全部放入/data/audio/{language}下***
-- ***数据已经转换成wav格式，采样率=16_000***
-- **不转换采样率的数据会影响模型的效果**
+- ***数据已经全部放入配置的 `data_rootpath/{language}` 下。***
+- ***数据已经转换成 WAV 格式，采样率为 16,000 Hz。***
+- **不转换采样率的数据会影响模型效果。**
 
 #### 2.4.1 配置文件
 
-diting/tools/tool.yaml
+配置文件为 `tools/tool.yaml`。字段结构如下，路径应按服务器实际数据位置修改：
 
 ```yaml
 change_audio2array:
-  data_rootpath: D:/data/audio/origin
+  data_rootpath: /data1/audio/origin
   en:
     enable: no
-    save_path: D:/data/audio/ft_audio/en
+    save_path: /data1/asr_datasets/audio_data_hf_en
   ar:
-    enable: no
-    save_path: D:/data/audio/ft_audio/ar
-  zh:
     enable: yes
-    save_path: D:/data/audio/ft_audio/zh
+    save_path: /data1/asr_datasets/audio_data_hf_ar
+  zh:
+    enable: no
+    save_path: /data1/asr_datasets/audio_data_hf_zh
   he:
     enable: no
-    save_path: D:/data/audio/ft_audio/he
+    save_path: /data1/asr_datasets/audio_data_hf_he
 ```
 
-change_audio2array：配置是change_audio2array.py类的配置项
-
-data_rootpath：数据根目录
-
-en ar zh he：语种文件夹，会和data_rootpath拼接，例如  D:/data/audio/origin/en
-
-enable：本次处理中，是否有该语言的数据需要预处理。取值：[no, yes]。
-
-save_path：该语种处理完的文件存储路径，最终存储路径是save_path/当天日期
+- `change_audio2array`：音频转换工具的配置节点。
+- `data_rootpath`：原始数据根目录。
+- `en/ar/zh/he`：语种文件夹，会与 `data_rootpath` 拼接，例如 `/data1/audio/origin/ar`。
+- `enable`：本次是否处理该语种，取值为 `yes` 或 `no`。
+- `save_path`：该语种转换后的数据集保存目录。执行前该目标目录不能已经存在，否则代码会报错；如需重新生成，应先人工确认并处理旧目录。
 
 #### 2.4.2 执行数据处理操作
 
-1. 创建docker容器（不用重复创建）
+1. 在服务器项目目录 `/data1/diting` 中，使用 Compose 的服务配置启动一个临时交互容器。该命令会继承当前镜像、目录挂载、`PYTHONPATH` 和 `security_opt`，退出后自动删除容器：
 
 ```shell
-docker run -itd --gpus all -v /data:/data --name trans_audio --ipc=host ft_env
+docker compose run --rm --no-deps train bash -lc 'source /home/conda/etc/profile.d/conda.sh && conda activate ftenv && exec bash'
 ```
 
-说明：
+以下命令均在容器内的 `/data1/diting` 目录执行，不需要再次手动设置 `PYTHONPATH`。
 
-**-v**：指定挂载到容器的磁盘，-v /data:/data代表将本机的/data挂载到容器的/data目录
-
-2. 进入容器
-
-```shell
-docker exec -it ft_env /bin/bash
-```
-
-3. 选择执行环境
-
-```shell
-conda activate ftenv
-cd /data/diting
-export PYTHONPATH=/data/diting
-```
-
-4. 检查csv文件
+2. 【可选预检】检查 CSV 文件：
 
 ```shell
 python tools/datacsv_check.py
 ```
 
-若有报错，请按照报错内容修改csv填充字段
+若有报错，请按照报错内容修改 CSV 或目录结构。`change_audio2array.py` 在正式转换前也会自动执行相同校验。
 
-5. 执行数据处理
+3. 执行数据处理：
 
 ```shell
 python tools/change_audio2array.py
 ```
 
+4. 将生成后的数据集路径配置到 `core/core.yaml` 的 `dataset_paths` 中，训练时再选择需要使用的 `split`。
+
+### 2.5 输出字段
+
+| 字段     | 类型         | 内容                                            |
+| -------- | ------------ | ----------------------------------------------- |
+| id       | string       | 随机生成的 UUID，去掉了连字符                   |
+| path     | string       | CSV 中记录的原始音频文件路径                    |
+| audio    | Audio(16000) | 音频数据，读取时包含 path、array、sampling_rate |
+| sentence | string       | 音频对应的文本，经过统一归一化（NFKC、去 tatweel、去 harakat、空白压缩） |
+| locale   | string       | 语言标识，例如 ar,ch,en                         |
+
 ## 3. 微调
 
 ### 3.1 微调流程及对应功能脚本
 
-1. 微调 core.ft.py
-2. 模型参数合并 core.merge_model.py
-3. ct2转换 core.ct2_whisper.py
+当前微调链路如下：
 
-***重要：4个步骤从前到后依赖，不可跳步骤执行***
+1. 离线数据预处理：`diting.py` 自动调用 `data_process/offline_ftdata_preprocess.py`，读取 `core/core.yaml` 中的数据集路径和 split，生成 Whisper 输入特征与标签。
+2. 参数微调：`core/ft_multi_gpu.py` 使用 8-bit 量化加载 base 模型、FP16 混合精度和 LoRA 训练；训练过程中不执行 eval。
+3. 模型参数合并：`core/merge_model.py` 只合并 `training_success.json` 指定的最终 checkpoint。
+4. CT2 转换：`core/ct2_whisper.py` 只转换上一步生成的 merged 模型，并检查转换结果是否完整。
+
+其中步骤 1～2 由 Compose 的 `train` 服务执行，步骤 3～4 由 `postprocess` 服务执行。`postprocess` 必须等待 `train` 以退出码 0 完成；训练失败时不会启动后处理。独立验证不属于该依赖链路。
 
 ### 3.2 执行方法
 
-1. 创建docker容器（不可重复创建）
+以下命令均在服务器的 `/data1/diting` 目录执行。当前默认镜像为 `ftenv:cuda128_fw121_devel`，也可通过 docker-compose.yaml文件中的`DITING_IMAGE` 指定本地已有镜像。可使用 `docker compose config` 检查最终配置。
+
+1. 只在后台执行训练，不执行 merge 和 CT2：
 
 ```shell
-docker run -itd --gpus all -v /data:/data --name trans_audio --ipc=host ft_env
+docker compose up -d train
 ```
 
-2. 进入容器
+查看实时日志：
 
 ```shell
-docker exec -it ft_env /bin/bash
+docker compose logs -f train
 ```
 
-3. 选择执行环境
+查看容器是否结束及退出状态：
 
 ```shell
-conda activate ftenv
-cd /data/diting
-export PYTHONPATH=/data/diting
+docker compose ps -a
 ```
 
-4. 执行微调、合并、转换的过程
+如需只训练 1 个 epoch：
 
 ```shell
-python diting.py --run ft
+FT_NUM_TRAIN_EPOCHS=1 docker compose up -d train
 ```
 
-参数解释：
-
---run ft：ft参数会统一执行参数微调、模型合并、ct2转换过程
-
-**说明：步骤4.执行微调过程的分解执行步骤如下。此处的3步，在前序步骤执行完成的情况下，希望单独执行后续步骤，可通过以下命令实现**
-
-1. 创建sign.txt文件
+2. 在前台执行完整的“训练 → merge → CT2”链路：
 
 ```shell
-python diting.py --run sign
+docker compose up --abort-on-container-exit --exit-code-from postprocess postprocess
 ```
 
-参数解释：
+该命令会先运行 `train`，仅在训练成功退出后运行 `postprocess`，并把 `postprocess` 的退出码返回给 shell。不要为该命令添加 `-d`，因为后台模式与等待容器结束、传递退出码的参数冲突。
 
---run sign：仅生成sign.txt文件
-
-2. 执行微调步骤
+3. 训练失败后，从人工指定的 checkpoint 续训：
 
 ```shell
-python core/ft.py
+RESUME_FROM_CHECKPOINT=/data1/diting/model_out/ft_model/<model_id>/checkpoint-N docker compose up -d train
 ```
 
-3. 执行模型参数合并步骤
+续训必须保留原任务的 `sign.txt`，checkpoint 必须直接位于该任务的 `ft_model/<model_id>` 目录下且包含 `trainer_state.json`。续训开始时会删除旧的 `training_success.json`，防止续训失败后误用旧成功状态；续训成功后重新生成最终 checkpoint 和成功状态。代码不会自动选择 checkpoint，也不会自动重启失败任务。
 
+4. 已确认训练成功，只需单独执行或重试后处理：
+
+```shell
+docker compose up --no-deps --abort-on-container-exit --exit-code-from postprocess postprocess
 ```
+
+`--no-deps` 会跳过 Compose 对 `train` 的依赖启动和等待，因此只能在已确认训练成功时使用。后处理代码仍会检查 `sign.txt`、`training_success.json` 和最终 checkpoint。
+
+### 3.3 配置文件
+
+训练数据、base 模型和 metrics 路径统一配置在 `core/core.yaml`，代码直接读取该文件，不使用 `DITING_DATASET_PATH`、`DITING_DATASET_SPLITS`、`DITING_MODEL_PATH` 或 `DITING_METRICS_PATH` 环境变量覆盖。
+
+当前配置为：
+
+```yaml
+dataset_paths:
+  - name: "/data1/diting/fleurs_hf"
+    split: ['test']
+  # - name: "/data1/asr_datasets/Casablanca"
+  #   split: ['train']
+  # - name: "/data1/asr_datasets/common_voice_21"
+  #   split: ['train', 'validation']
+model_path: "/data1/diting/whisper-large-v3-turbo"
+metrics_path: "/data1/metrics"
+```
+
+- `dataset_paths`：数据集配置列表，每一项必须同时包含 `name` 和 `split`。多个数据源及其 split 会在预处理阶段合并。当前 `fleurs_hf/test` 是小规模测试配置，正式训练应按实际数据改为相应训练 split。
+- `model_path`：本地 Whisper base 模型目录，当前为 `whisper-large-v3-turbo`。
+- `metrics_path`：本地 WER/CER metrics 目录，需要包含 `wer` 和 `cer` 子目录。
+- `project_path`：当前不需要在 YAML 中配置，代码根据项目文件位置自动确定项目根目录。
+
+`docker-compose.yaml` 中可通过环境变量覆盖以下训练参数及验证服务所需的模型 ID，***参数修改建议联系研发***：
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `FT_LOAD_IN_8BIT` | `true` | 是否以 8-bit 量化加载 base 模型 |
+| `FT_FP16` | `true` | 是否启用 FP16 混合精度 |
+| `FT_NUM_TRAIN_EPOCHS` | `2` | 训练 epoch 数 |
+| `FT_TRAIN_BATCH_SIZE` | `20` | 每个设备的训练 batch size |
+| `FT_GRADIENT_ACCUMULATION_STEPS` | `5` | 梯度累积 step 数 |
+| `FT_MAX_STEPS` | `-1` | 最大训练 step；`-1` 表示不由该参数限制 |
+| `FT_SAVE_STEPS` | `200` | 每隔多少 step 保存 checkpoint |
+| `FT_LOGGING_STEPS` | `10` | 每隔多少 step 记录日志 |
+| `RESUME_FROM_CHECKPOINT` | 空 | 人工指定续训 checkpoint 的容器内绝对路径 |
+| `MODEL_ID` | 无默认值 | `eval` 服务要验证的模型 ID，传入 `--model_id`；`0` 表示基座模型。未设置时只影响 `eval` 服务，`eval` 容器启动后立即报错退出；`train` 和 `postprocess` 不受影响 |
+
+GPU ID、训练进程数和分布式配置不在 Compose 中覆盖，统一以 `accelerate_configs/accelerate_config.yaml` 为准。
+
+### 3.4 注意事项
+
+为避免任务互相覆盖，并保证训练失败后可以恢复，当前代码使用以下状态和目录：
+
+- `sign.txt`：新训练开始时在项目根目录创建，内容为当前 `model_id`，形如 `20260902.2790`。新训练发现该文件已存在时会拒绝启动；人工续训则需要保留原任务的该文件。
+- `ft_dataset_cache.ready`：完整离线预处理缓存的标志。只有该标志与对应 `offline_ds/offline_ds_<model_id>/dataset_dict.json` 同时存在时才复用缓存；不完整缓存会重新生成。
+- `training_success.json`：训练成功并完成 GPU/多进程同步后，由主进程写入 `model_out/ft_model/<model_id>/training_success.json`。内容包含 `model_id` 和 `final_checkpoint`，是后处理选择最终 checkpoint 的依据。
+- checkpoint：按 `FT_SAVE_STEPS` 保存，`save_total_limit=None`，不会因数量上限自动删除。训练结束还会保存最终完整 checkpoint，包含 LoRA adapter 及 Trainer 的 optimizer、scheduler、RNG、scaler 和 `trainer_state.json` 等状态。
+
+正常完成 merge 和 CT2 后，代码才会删除 `sign.txt` 与 `ft_dataset_cache.ready`。训练、merge 或 CT2 任一步失败，相关标志和现场都会保留，且 `postprocess` 不会处理旧的或全部的 checkpoint。
+
+如果确认没有任务正在运行，且需要人工清理失败任务的标志，可在容器内项目根目录执行：
+
+```shell
+python diting.py --run clear
+```
+
+该命令只清理 `sign.txt` 和数据预处理 ready 标志，不会选择 checkpoint、执行训练或转换模型。执行前必须核对任务状态，不能用于清理正在运行的任务。
+
+### 3.5 每次启动微调的数据建议
+
+- 总语音时长：建议每次微调增加100小时以上的语音训练数据
+- 单条语音时长：建议每个语音文件的总时长在10s-20s左右，且是有效时长。太短的片段无法提供足够的信息，太长的片段会增加训练复杂度。合理的时长可以确保模型在处理长段落时的稳定性，同时避免内存和计算资源的过多消耗。
+- 语音完整性：保证每个语音文件中的语音是完整的句子，最大程度保证语义完整
+- 数据多样性：尽量覆盖 **不同的语言场景的语音**，**不同性别、不同年龄的人的语音**。数据量越多、场景越多的数据，越有利于模型的泛化能力。
+
+## 4. 生成faster-whisper模型
+
+本章用于在 `train` 成功完成后，人工分步执行模型参数合并（merge）和 CTranslate2（CT2）转换。两个脚本都会读取 `training_success.json` 中记录的最终 checkpoint，不会遍历或处理全部历史 checkpoint。
+
+### 4.1 确认训练已成功结束。在服务器项目目录 `/data1/diting` 执行：
+
+```shell
+docker compose ps -a
+docker compose logs --tail=50 train
+```
+
+必须确认 `train` 容器的退出码为 0。训练失败或仍在运行时，不要执行本章操作。
+
+### 4.2使用 `postprocess` 服务的镜像和目录挂载启动临时交互容器：
+
+```shell
+docker compose run --rm --no-deps postprocess bash -lc 'source /home/conda/etc/profile.d/conda.sh && conda activate ftenv && exec bash'
+```
+
+`--no-deps` 用于跳过 Compose 对 `train` 的依赖启动和等待，因此必须先确认训练已经成功。以下命令均在容器内的 `/data1/diting` 目录执行。
+
+### 4.3 确认当前任务和训练成功状态：
+
+```shell
+cat sign.txt
+cat model_out/ft_model/<model_id>/training_success.json
+```
+
+其中 `<model_id>` 替换为 `sign.txt` 中记录的任务 ID。`training_success.json` 应包含当前任务的 `model_id` 和 `final_checkpoint`，并确认对应的最终 checkpoint 目录及 LoRA adapter 文件存在。
+
+### 4.4 手动执行 merge+CT2：
+
+- docker compose方式
+
+```shell
+docker compose up \
+  --no-deps \
+  --abort-on-container-exit \
+  --exit-code-from postprocess \
+  postprocess
+```
+
+- python方式
+
+```shell
 python core/merge_model.py
 ```
 
-4. 执行CTranslate2转换模型
+脚本从 `training_success.json` 读取最终 checkpoint，将 LoRA adapter 与 `core/core.yaml` 中配置的 base 模型合并，输出完整的 Transformers 模型：
+
+```text
+model_out/merged_model/<model_id>/checkpoint-N/
+```
+
+只有命令退出码为 0 时才继续执行 CT2。如果 merge 失败，应保留现场并先排查问题，不要执行后续转换和清理操作。
+
+### 4.5 手动执行 CT2 转换：
 
 ```shell
 python core/ct2_whisper.py
 ```
 
-### 3.3 配置文件
+脚本根据 `training_success.json` 找到同一最终 checkpoint 对应的 merged 模型，并转换为 Faster-Whisper 可加载的 CTranslate2 格式：
 
- 配置文件是diting/core/core.yaml，配置参数意义如下
-
-```yaml
-dataset_paths:
-  - name: "E:/huggingface/datasets/common_voice_datasets/mgb2_ar"
-  - split: ['train']
-  - name: "E:/huggingface/datasets/common_voice_datasets/common-17_ar"
-  - split: ['train', 'validation']
-model_path: "E:/huggingface/models/whisper-large"
-metrics_path: "E:/huggingface/metrics"
-project_path: "E:/code/diting"
+```text
+model_out/ct2_model/<model_id>/checkpoint-N/
 ```
 
-dataset_paths: 配置数据源的路径，必须有成对的name和split。一对name、split代表一个数据源的名称和其对应的数据分片。
+转换完成后，代码会检查 `model.bin`、`config.json`、`tokenizer.json` 和 `preprocessor_config.json` 是否存在。CT2 转换失败或输出不完整时，命令会非零退出，此时不要清理任务标志。
 
-model_path：openai-whisper的路径
+### 4.6 确认 merge 和 CT2 均已成功后，清理本次任务标志：
 
-metrics_path：验证函数的路径
+```shell
+python diting.py --run clear
+```
 
-project_path：项目路径
+单独执行 `core/merge_model.py` 和 `core/ct2_whisper.py` 不会自动删除 `sign.txt` 与 `ft_dataset_cache.ready`，因此需要在两步全部成功后手动执行上述清理命令。任何一步失败时都不要执行清理，以便排查问题并重试；重试 merge 时会重新生成该最终 checkpoint 对应的 merged 目录。
 
-### 3.4 注意事项
+## 5. 验证
 
-为保证微调过程同时只有一个程序在执行，diting.py在执行后，会在diting目录下创建sign.txt文件，微调流程结束后，sign.txt文件会被脚本删除。
+验证阶段用于独立评估 base 模型或 CT2 微调模型，计算 WER 和 CER。训练阶段的 `eval_strategy="no"`，不会自动执行本章验证；需要在训练和后处理完成后单独运行。
 
-sign.txt内容为当前程序编号，形如20240902.2790。
-
-如果此文件存在，微调过程的三个脚本，会分别从配置的 模型存储目录、参数合并存储目录、ct2转换模型存储目录下的20240902.2790读取模型信息。
-
-正常情况下，如果在流程执行完成后，sign.txt文件存在，则流程存在异常，请查看日志。
-
-## 4. 验证
-
-验证阶段即微调模型的效果验证，会对结果模型进行WER和CER的计算。
-
-### 4.1 WER和CER
+### 5.1 WER和CER
 
 WER（Word Error Rate）和CER（Character Error Rate）通常用于评估ASR（自动语音识别）的识别准确率。
 
@@ -349,7 +490,7 @@ WER=（ASR多识别单词数+ASR漏识别单词数+ASR识别的单词和参考�
 
 CER=（ASR多识别字符数+ASR漏识别字符数+ASR识别的字符和参考文本不同的字符数）/参考文本总字符数
 
-### 4.2 阿拉伯语的标符
+### 5.2 阿拉伯语的标符
 
 在阿拉伯语中，省略标符可影响单词意义，但基本不对母语者有影响。但在ASR中，对CER和WER影响明显。
 
@@ -361,39 +502,81 @@ eg.
 - **كُتُب (kutub)**：书籍
 - **كِتَاب (kitāb)**：一本书
 
-### 4.3 验证指标
+### 5.3 验证指标
 
-diting在验证脚本中，输出4项指标，分别为 **去标符的WER，去标符的CER，带标符的WER，带标符的CER**
+验证脚本对每个被评估的 checkpoint 输出 4 项指标：**去标符的 WER、去标符的 CER、带标符的 WER、带标符的 CER**，并在最后输出这四项指标的算术平均值。WER/CER metrics 从 `core/core.yaml` 的 `metrics_path` 离线加载。
 
-### 4.4 执行验证模型脚本
+### 5.4 执行验证模型脚本
 
-1. 创建docker容器（不用重复创建）
+验证前需确认 `eval/eval.yaml` 中的模型和数据路径均已挂载到容器。以下提供两种执行方式。
 
-```shell
-docker run -itd --gpus all -v /data:/data --name trans_audio --ipc=host ft_env
-```
+#### 5.4.1 docker compose 方式
 
-2. 进入容器
+`docker-compose.yaml` 提供一次性服务 `eval`，它与 `train`、`postprocess` 共用公共配置（镜像、目录挂载、离线环境变量、GPU），但没有 `depends_on`，不需要先启动训练或后处理。以下命令均在服务器的 `/data1/diting` 目录执行。
 
-```
-docker exec -it ft_env /bin/bash
-```
-
-3. 选择执行环境
+1. 验证微调后的 CT2 模型，默认读取 `Audio.array`：
 
 ```shell
-conda activate ftenv
-cd /data/diting
-export PYTHONPATH=/data/diting
+MODEL_ID=<model_id> docker compose up eval
 ```
 
-4. 执行验证脚本
+`model_id` 对应 `model_out/ct2_model/<model_id>/` 下的任务目录，脚本会评估该目录中的 checkpoint。
+
+2. 【按需执行】验证基座模型：
 
 ```shell
-python diting.py --run eval --model_id {model_id}
+MODEL_ID=0 docker compose up eval
 ```
 
-5. 【按需执行】执行验证基座模型脚本
+未设置 `MODEL_ID` 时，`eval` 容器启动后会立即报错 `MODEL_ID 未设置，请使用 MODEL_ID=<model_id> docker compose up eval 启动` 并以退出码 1 结束，不会静默执行。
+
+`eval` 服务刻意没有使用 `${MODEL_ID:?...}` 这种必填写法：Compose 在解析阶段会对整个 `docker-compose.yaml` 做变量替换，所有服务都会被检查，因此那样写会导致 `docker compose up -d train`、`postprocess` 等命令也因缺少 `MODEL_ID` 直接失败。现在是“变量可为空 + 容器内校验”，`train` 和 `postprocess` 不受影响。
+
+3. 需要把 `eval` 容器的退出码返回给 shell（例如在脚本中判断验证是否成功）时：
+
+```shell
+MODEL_ID=<model_id> docker compose up --abort-on-container-exit --exit-code-from eval eval
+```
+
+`eval` 服务固定使用默认的 `--data_type array`。需要按音频文件路径（`--data_type audio`）验证时，使用下面的 python 方式。
+
+4. 查看执行进度：
+
+```shell
+docker compose logs -f eval
+```
+
+容器内没有 TTY，tqdm 进度条在日志中不便查看。脚本每处理 100 条样本输出一行进度，模型加载完成和单次评估结束时也会各输出一行，格式如下：
+
+```text
+进度: gpu 0, model <checkpoint_dir>, 100/<样本总数>
+```
+
+基座模型的 `model` 显示为 `base`。`eval` 服务已设置 `PYTHONUNBUFFERED=1`，这些输出会实时写入日志，不需要等任务结束。进度间隔由 `eval/fasterwhisper_eval.py` 中的 `PROGRESS_INTERVAL` 控制。
+
+#### 5.4.2 python 方式
+
+1. 确认 `eval/eval.yaml` 中的模型和数据路径均已挂载到容器，并确认环境已安装 `faster-whisper`。使用临时交互容器进入项目环境：
+
+```shell
+docker compose run --rm --no-deps train bash -lc 'source /home/conda/etc/profile.d/conda.sh && conda activate ftenv && exec bash'
+```
+
+2. 验证微调后的 CT2 模型，默认读取 `Audio.array`：
+
+```shell
+python diting.py --run eval --model_id <model_id>
+```
+
+`model_id` 对应 `model_out/ct2_model/<model_id>/` 下的任务目录，脚本会评估该目录中的 checkpoint。
+
+3. 如需读取音频文件路径进行验证：
+
+```shell
+python diting.py --run eval --model_id <model_id> --data_type audio
+```
+
+4. 【按需执行】验证基座模型：
 
 ```shell
 python diting.py --run eval --model_id 0
@@ -401,273 +584,66 @@ python diting.py --run eval --model_id 0
 
 **参数解释：**
 
---run eval：执行验证过程
+- `--run eval`：独立执行验证过程。
+- `--model_id`：必填。`0` 表示 `eval/eval.yaml` 中配置的基座 Faster-Whisper 模型，其他值表示 CT2 输出目录中的任务 ID。
+- `--data_type`：可选值为 `array` 或 `audio`，默认 `array`。`array` 读取 `sample['audio']['array']`，`audio` 读取 `sample['audio']['path']`。
 
---model_id：要执行验证的model id或0。查看model_id的值，在CTranslate2输出目录下；0代表基座模型
+同一份数据、同一个基座模型的验证结果可以复用，不需要在每次微调后重复计算基座指标。
 
-**说明：**
+### 5.5 执行验证基座模型脚本
 
-每一份数据基座模型验证只需要执行1次，不需要多次执行
-
-### 4.5 执行验证基座模型脚本
-
-### 4.5查看日志
-
-在验证流程结束后，日志在 {PROJECT_PATH}/log_dir/{model_id}/eval_log/asr_cp _ {model_id} _ array.txt。
-
-日志中可以查看 **WER带标符、CER带标符、WER去标符、CER去标符** 四个评估值
-
-### 4.6 验证的数据集
-
-获取验证数据的两种方式：
-
-- 将所有的音频数据做分割，将8成分给微调，2成分给验证
-- **固定的验证数据集，验证仅做准确率计算，为微调结果提供参考，所以几乎不用变动。且不变动容易和之前的模型做比较。**
-
-### 4.7 配置文件 
-
-- 位置
-
-eval/eval.yaml
-
-- 解释
-
-```yaml
-gpus: "1,2,3,4"
-num_process_pergpu: 4
-faster_whisper: "/home/huggingface/models/faster-whisper"
-array_data_path: "/home/huggingface/datasets/common_voice_datasets/common-17_arsub"
-audio_data_path: "/home/huggingface/datasets/common_voice_datasets/common-17_arsub"
-split: test
-```
-
-gpus：用于执行验证的GPU id。注意：在容器内通过nvidia-smi查看id
-
-num_process_pergpu：单个GPU上执行的进程数
-
-faster_whisper：基座模型的位置，在验证基座模型时生效
-
-array_data_path：验证数据的位置，必须包含Audio.array字段
-
-audio_data_path：验证数据的位置，必须包含path字段
-
-split：取数据集的指定数据分区用于验证
-
-## 5. 项目结构及使用方法
-
-### 5.1 项目目录说明
-
-```
-diting/
-├── api
-│   └── data_process.py  					
-├── core				 					# 核心步骤文件夹：微调+合并+转换
-│   ├── ct2_whisper.py   					## - 步骤3：Ctranslate2转换模型主类
-│   ├── ft.py            					## - 步骤1：微调主类
-│   ├── merge_model.py   					## - 步骤2：合并模型参数主类
-│   ├── start_tensorboard.sh
-│   └── tensorboard_ui.service
-├── data_process
-│   ├── load_data.py     					## 加载数据脚本，将语音文件变成datasets.features.Audio处理方法
-├── diting.py			 					# 项目主入口
-├── eval				 					# 验证代码文件夹
-│   ├── eval.yaml		 					## eval配置文件
-│   ├── fasterwhisper_checkpoint_eval.py	## 微调模型验证脚本
-│   └── fasterwhisper_eval.py				## 基座模型验证脚本
-├── README.md								# 帮助文档
-├── tools									# 工具类
-│   ├── change_audio2array.py				## 将语音文件转成微调需要的数据类型
-│   ├── change_localpath2server.py		    ## @deprecated
-│   ├── datacsv_check.py					## 校验方法：检查数据准备的csv文件是否符合规范
-│   └── tool.yaml							## 工具类的配置文件
-└── util									# 公共类
-│   ├── common.py							## 微调代码的配置文件
-│   ├── features.py
-│   ├── logger.py
-│   └── utils.py
-├── model_out                               # 输出模型文件夹，文件夹从上到下对应过程先后
-│   ├── ft_model							## 1. 微调的输出模型
-│   ├── merged_model                        ## 2. 合并输出模型
-│   ├── ct2_model                           ## 3. faster-whisper态模型
-├── log_dir                                 # 存储日志文件夹
-    ├── eval_dir							## 验证wer和cer的输出日志
-    ├── tensor_dir                          ## tensorboard日志
-
-```
-
-### 5.2 主要类的使用
-
-#### 5.2.1 diting.py
-
-- 作用：主类，入口类
-- 参数
-
---run：指定运行模式，必须传入，取值sign ft eval。
-
-​	sign指只生成sign.txt文件，用于手动执行微调中每个小步骤
-
-​	ft指执行整个微调流程，包括参数微调、模型参数合并、CTranslate2转换
-
-​	eval指执行验证过程，调用。必须和--model_id一同指定
-
---model_id：指定在--run eval 的验证过程中，要验证的model_id；当model_id=0时，验证基座模型
-
---data_type：--run eval时，可选指定。取值[array, audio]。array代表处理Audio，audio代表处理音频数据。默认是array
-
-- 样例
+基座模型通过 `--model_id 0` 指定，其路径来自 `eval/eval.yaml` 的 `faster_whisper`：
 
 ```shell
-# 单步执行时生成sign
-python diting.py --run sign
-# 整体执行微调-合并模型-ctranslate模型
-python diting.py --run ft
-# 验证微调模型，数据源是audio.array
-python diting.py --run eval --model_id 20240918.29775
-# 验证微调模型，数据源是path
-python diting.py --run eval --model_id 20240918.29775 --data_type audio
-# 验证基座模型
 python diting.py --run eval --model_id 0
 ```
 
-#### 5.2.2 core/ft.py
+如果验证音频路径数据，可追加 `--data_type audio`；不追加时默认使用 `array`。
 
-- 作用：希望单步执行。微调参数主类，微调openai-whisper-large-v3的参数，并输出微调后的模型参数
-- 说明
+### 5.6查看日志
 
-执行之前，先保证项目根目录下sign.txt已经存在，文件中记录的model_id是当此微调参数的任务编号。如果文件不存在，使用
+验证日志保存在：
 
-`python diting.py --run sign`创建文件。
-
-- 执行方法
-
-```shell
-python core/ft.py 
+```text
+/data1/diting/log_dir/eval_log/<model_id>/asr_cp_<model_id>_array.txt
 ```
 
-- 存储目录
+日志中可以查看 **WER 带标符、CER 带标符、WER 去标符、CER 去标符** 四个评估值及平均值。当前代码即使使用 `--data_type audio`，日志文件名仍保持 `_array.txt` 后缀；再次验证同一 `model_id` 时会覆盖同名旧日志。
 
-diting/model_out/{model_id}
+### 5.7 验证的数据集
 
-#### 5.2.3 core/merge_model.py
+获取验证数据的两种方式：
 
-- 作用：希望单步执行。用于合并微调参数和openai-whisper-large-v3的参数，并输出合并之后的模型
-- 说明
+- 在数据准备阶段划分训练集和验证集。当前音频转换工具按 90% `train`、10% `test` 划分，但训练主流程只读取 `core/core.yaml` 配置的训练 split，不会自动使用测试 split 做 eval。
+- **使用固定验证数据集。验证仅用于准确率计算，保持数据和 split 不变，便于与历史模型比较。**
 
-执行之前，先保证sign.txt存在，且sign.txt中记录model_id的5.2.2步骤结果已经存在
+验证脚本通过 `load_from_disk(...)[split]` 加载 `eval/eval.yaml` 指定的数据集和 split。
 
-- 执行方法
+### 5.8 配置文件 
 
-```shell
-python core/merge_model.py
+- 位置：`eval/eval.yaml`。
+- 配置示例（路径必须改为服务器上实际存在且已挂载到容器的目录）：
+
+```yaml
+gpus: "0"
+num_process_pergpu: 4
+faster_whisper: "/data1/whisper-model/faster-whisper"
+array_data_path: "/data1/asr_datasets/common-17_arsub"
+audio_data_path: "/data1/asr_datasets/common-17_arsub"
+split: test
 ```
 
-- 存储目录
-
-diting/merged_model/{model_id}
-
-#### 5.2.4 core/ct2_whisper.py
-
-- 作用：希望单步执行。将合并参数后的模型，做CTranslate2的转换，输出转换后的模型
-- 说明：
-
-执行之前，先保证sign.txt存在，且sign.txt中记录的model_id的5.2.3步骤结果已经存在
-
-- CTranslate2转换模型的作用
-
-CTranslate2 是一个高效的推理引擎，专门用于加速和优化机器翻译、文本生成等任务中的模型推理。主要作用是：
-
-推理优化：减少计算开销
-
-内存优化：转换后的模型通常占用更少的内存
-
-- 执行方法
-
-```shell
-python core/ct2_whisper.py
-```
-
-- 存储目录
-
-diting/ct2_model/{model_id}
-
-### 5.3 工具类的使用
-
-#### 5.3.1 tools/datacsv_check.py
-
-- 作用：校验加载数据配置的csv文件的合法性
-- 参数：
-
-参数从tools/tool.yaml中取，详细查看2.4.1章节
-
-- 样例
-
-```shell
-python tools/datacsv_check.py
-```
-
-#### 5.3.2 tools/chage_audio2array.py
-
-- 作用：将现场提供的音频文件变成datasets.features.Audio格式
-- 参数：
-
-参数从tools/tool.yaml中取，详细查看2.4.1章节
-
-- 样例
-
-```
-python tools/change_audio2array.py
-```
-
-## 6. 测试结果
-
-### 6.1运行时长 
-
-GPU：NVIDIA A40 46G x1
-
-微调数据条数：24654
-
-验证数据条数：10480
-
-微调轮数：5
-
-合并模型个数：5
-
-转换模型个数：5
-
-验证模型个数：5
-
-| 执行过程               | 耗时                      |
-| ---------------------- | ------------------------- |
-| 微调时长               | 12.195h（平均每轮2.439h） |
-| 合并模型时长           | 4分21秒                   |
-| 转换模型时长           | 2分01秒                   |
-| 验证过程时长（单进程） | 5.45h                     |
-| 验证过程时长（2进程）  | 4.05h                     |
-| 验证过程时长（3进程）  | 3.48h                     |
-| 验证过程时长（4进程）  | 3.28h                     |
-| 验证过程时长（5进程）  | 3.01h                     |
-
-### 6.2 错误率
-
-基座模型为 Systran/faster-whisper-large-v3
-
-m_165、m_330、m_495、m_660、m_825是5轮微调后的结果模型
-
-错误率，模型效果越好
-
-|           | 基座   | m_165  | m_330  | m_495  | m_660  | m_825  |
-| --------- | ------ | ------ | ------ | ------ | ------ | ------ |
-| WER       | 0.2667 | 0.2088 | 0.2011 | 0.2026 | 0.2059 | 0.2087 |
-| CER       | 0.0751 | 0.0601 | 0.0578 | 0.0573 | 0.0585 | 0.0596 |
-| WER带标符 | 0.4227 | 0.3691 | 0.3498 | 0.3572 | 0.3742 | 0.3758 |
-| CER带标符 | 0.1654 | 0.1554 | 0.1440 | 0.1443 | 0.1579 | 0.1576 |
+- `gpus`：用于验证的 GPU ID，在容器内通过 `nvidia-smi` 确认。
+- `num_process_pergpu`：单个 GPU 上执行的验证进程数。
+- `faster_whisper`：基座 Faster-Whisper 模型目录，在 `--model_id 0` 时生效。
+- `array_data_path`：`array` 验证数据目录，样本需包含 `audio.array`。
+- `audio_data_path`：`audio` 验证数据目录，样本需包含 `audio.path`。
+- `split`：从数据集中读取的指定分区。
+- WER/CER 不在这里配置，统一读取 `core/core.yaml` 的 `metrics_path`。
 
 ### 6.3 每次启动微调的数据量建议
 
-- 总语音时长：建议每次微调增加100小时以上的语音训练数据
-- 单条语音时长：建议每个语音文件的总时长在10s-20s左右，且是有效时长。太短的片段无法提供足够的信息，太长的片段会增加训练复杂度。合理的时长可以确保模型在处理长段落时的稳定性，同时避免内存和计算资源的过多消耗。
-- 语音完整性：保证每个语音文件中的语音是完整的句子，最大程度保证语义完整
-- 数据多样性：尽量覆盖 **不同的语言场景的语音**，**不同性别、不同年龄的人的语音**。数据量越多、场景越多的数据，越有利于模型的泛化能力。
+- 
 
 ## 7. 版本日志
 
@@ -686,3 +662,33 @@ V1.1：
 V1.2 :
 
 2025/2/7 适配faster-whisper 1.1.1版本
+
+V1.3：
+
+2026/11/18 适配当前训练与部署流程：
+
+- 新增 `docker-compose.yaml`，将 `train` 与 `postprocess` 拆分为一次性服务，后处理依赖训练成功退出。
+- 新增独立的一次性服务 `eval`，通过环境变量 `MODEL_ID` 指定待验证模型，不依赖 `train` 与 `postprocess`。
+- 训练阶段取消 eval，验证保持独立；按 step 保存完整 checkpoint，不限制保留数量。
+- 支持人工指定 checkpoint 续训，失败任务不自动重启。
+- 新增 `training_success.json`，后处理只合并并转换最终 checkpoint；CT2 失败会非零退出，全部成功后才清理任务标志。
+- 数据集、base 模型和 metrics 路径统一从 `core/core.yaml` 读取；GPU 与进程数统一从项目 Accelerate 配置读取。
+- 增加离线预处理缓存完整性检查和 FLEURS 数据字段适配。
+
+# 最佳实践
+
+## 1. 微调whisper-large-v3-turbo
+
+- lora r=32
+- lora_alpha=32
+- lora_dropout=0.05
+- learning_rate=2e-4
+
+## 2. 微调whisper-large-v3
+
+- lora r=32
+- lora_alpha=32
+- lora_dropout=0.05
+- learning_rate=6e-5
+- FT_LORA_EXCLUDE_MODULES: '${FT_LORA_EXCLUDE_MODULES-.*decoder\.layers\.\d+\.self_attn\..*}'
+

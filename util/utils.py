@@ -5,6 +5,7 @@ from datetime import datetime
 import time
 import functools
 import re
+import unicodedata
 import yaml
 import json
 from pathlib import Path
@@ -80,12 +81,21 @@ def find_last_n_checkpoint(n: int):
     last_n_checkpoint = [f'checkpoint-{checkpoint_id}' for checkpoint_id in checkpoint_ids]
     return last_n_checkpoint
 
-# 去除阿拉伯文的标符
-def remove_arabic_diacritics(text):
-    # 匹配阿拉伯语中的标符（元音符号等）
-    arabic_diacritics = re.compile(r'[\u0610-\u061A\u064B-\u065F\u06D6-\u06DC\u06DF-\u06E8\u06EA-\u06ED]')
-    # 使用正则表达式去除标符
-    return re.sub(arabic_diacritics, '', text)
+_ARABIC_DIACRITICS_RE = re.compile(
+    r'[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06DC\u06DF-\u06E8\u06EA-\u06ED]'
+)
+_TATWEEL = '\u0640'
+_WHITESPACE_RE = re.compile(r'\s+')
+
+# 阿拉伯语文本统一归一化：NFKC -> 去 tatweel -> 去 harakat -> 空白压缩
+def normalize_arabic_text(text):
+    if text is None:
+        text = ''
+    text = unicodedata.normalize('NFKC', str(text))
+    text = text.replace(_TATWEEL, '')
+    text = _ARABIC_DIACRITICS_RE.sub('', text)
+    text = _WHITESPACE_RE.sub(' ', text).strip()
+    return text
 
 def read_yaml(config_path):
     with open(config_path, 'r') as file:

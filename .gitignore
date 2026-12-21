@@ -1,0 +1,16 @@
+# 项目目录
+.reasonix/
+.vscode/
+test/
+whisper-tiny/
+docs/
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+reasonix.toml
+log_dir/
+numa.txt
