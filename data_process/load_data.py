@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 import os.path
 import sys
+import json
 import pandas as pd
 import datasets
 import glob
@@ -11,7 +12,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from util.utils import normalize_arabic_text
+from util.utils import normalize_arabic_text, sanitize_and_quantize_segments
 
 class UserAudioConfig(datasets.BuilderConfig):
     '''
@@ -40,6 +41,8 @@ class UserAudio(datasets.GeneratorBasedBuilder):
                     "audio": datasets.features.Audio(sampling_rate=16_000),
                     "sentence": datasets.Value("string"),
                     "locale": datasets.Value("string"),
+                    "has_timestamps": datasets.Value("bool"),
+                    "segments": datasets.Value("string"),
                 }
             ),
         )
@@ -74,27 +77,59 @@ class UserAudio(datasets.GeneratorBasedBuilder):
                 ]
     
     def _generate_examples(self, path, locale):
-        """
-        遍历指定路径下的所有 CSV 文件，并逐行生成样本数据。
-        假设 CSV 文件中包含 'path' 和 'text' 字段。
-        """
-        csv_files = glob.glob(os.path.join(path, "*.csv"))
+        """读取目录下 CSV 与 JSONL 标注文件，产出统一的 7 列结构。"""
+        csv_files = sorted(glob.glob(os.path.join(path, "*.csv")))
+        jsonl_files = sorted(glob.glob(os.path.join(path, "*.jsonl")))
         print(f'csv_files: {path} {csv_files}')
-        # 逐个文件进行解析
-        for csv_file in csv_files:  
+
+        for csv_file in csv_files:
             df = pd.read_csv(csv_file, header=None, delimiter='\t')
-            # df = pd.read_csv(csv_file, header=None, delimiter=',')
-            # 遍历每一行
             for _, row in df.iterrows():
                 unique_id = str(uuid.uuid4()).replace('-', '')
                 audio_path = row[0]
                 sentence = str(row[1])
                 sentence_norm = normalize_arabic_text(sentence)
-                # 返回数据集的每一条记录
                 yield unique_id, {
-                    "id": str(unique_id),  # 这里将行号作为 id
-                    "path": audio_path,  # 原始的音频路径
-                    "audio": audio_path,  # datasets.features.Audio 会自动加载此路径的音频
+                    "id": str(unique_id),
+                    "path": audio_path,
+                    "audio": audio_path,
                     "sentence": sentence_norm,
-                    "locale": locale  # 使用传入的 locale 参数
+                    "locale": locale,
+                    "has_timestamps": False,
+                    "segments": "[]",
                 }
+
+        for jsonl_file in jsonl_files:
+            with open(jsonl_file, 'r', encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    row = json.loads(line)
+                    audio_path = row["path"]
+                    raw_segments = row.get("segments")
+                    has_ts = bool(row.get("has_timestamps", bool(raw_segments)))
+                    cleaned_segments = []
+                    if has_ts:
+                        cleaned_segments = sanitize_and_quantize_segments(raw_segments)
+                        if not cleaned_segments:
+                            has_ts = False
+                        segments_str = json.dumps(cleaned_segments, ensure_ascii=False)
+                        sentence_norm = normalize_arabic_text(
+                            row.get("sentence") or " ".join(s["text"] for s in cleaned_segments)
+                        )
+                    else:
+                        segments_str = "[]"
+                        sentence_norm = normalize_arabic_text(row.get("sentence", ""))
+
+                    locale_val = row.get("locale") or locale
+                    unique_id = str(uuid.uuid4()).replace('-', '')
+                    yield unique_id, {
+                        "id": str(unique_id),
+                        "path": audio_path,
+                        "audio": audio_path,
+                        "sentence": sentence_norm,
+                        "locale": locale_val,
+                        "has_timestamps": has_ts,
+                        "segments": segments_str,
+                    }

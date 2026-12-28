@@ -37,24 +37,73 @@ services:
       OMP_NUM_THREADS: "16"
       NUMEXPR_NUM_THREADS: "16"
       KMP_BLOCKTIME: "0"
+      # LoRA 低秩矩阵的秩 r和alpha（默认 32），数值越大适配能力越强，但显存占用和训练参数量也越大。
       FT_LORA_R: ${FT_LORA_R:-32}
       FT_LORA_ALPHA: ${FT_LORA_ALPHA:-32}
       FT_LORA_DROPOUT: ${FT_LORA_DROPOUT:-0.05}
       FT_LORA_TARGET_MODULES: ${FT_LORA_TARGET_MODULES:-q_proj,k_proj,v_proj,out_proj}
-      FT_LORA_EXCLUDE_MODULES: '${FT_LORA_EXCLUDE_MODULES-.*decoder\.layers\.\d+\.self_attn\..*}'
-      FT_LOAD_IN_8BIT: ${FT_LOAD_IN_8BIT:-true}
+      # 微调策略档位：auto / turbo / deep_decoder（默认 auto）。
+      # auto 按 decoder 层数自动选择（<=8 层用 turbo，否则用 deep_decoder）；
+      # turbo 对所有目标模块注入 LoRA；deep_decoder 排除底层 decoder self_attn，仅训练顶层模块。
+      FT_PROFILE: ${FT_PROFILE:-auto}
+      # deep_decoder 档位下保留 LoRA 的“顶层 decoder 层数”（默认 4），从最后一层往前数。
+      FT_DECODER_TOP_LAYERS: ${FT_DECODER_TOP_LAYERS:-4}
+      # 额外排除在 LoRA 之外的模块正则表达式；auto 按档位自动排除，none（或空字符串）表示不排除任何模块。
+      FT_LORA_EXCLUDE_MODULES: ${FT_LORA_EXCLUDE_MODULES:-auto}
+      # 是否以 8bit 量化方式加载基座模型（true/false，默认 false），开启可大幅降低显存占用。
+      FT_LOAD_IN_8BIT: ${FT_LOAD_IN_8BIT:-false}
+      # 训练总轮数（epoch）；auto 使用档位默认值（turbo 为 5.0，deep_decoder 为 3.0），也可直接填数值（如 3、2.5）。
+      # 若 FT_MAX_STEPS > 0，则优先按最大步数训练。
+      FT_NUM_TRAIN_EPOCHS: ${FT_NUM_TRAIN_EPOCHS:-auto}
+      # 全局统一学习率；auto 表示不统一覆盖，改用下面分层的 encoder / decoder 学习率。
+      # 若设为具体数值且未单独指定分层学习率，则各层都优先使用该全局学习率（auto 或留空生效）。
+      FT_TRAIN_LEARNING_RATE: ${FT_TRAIN_LEARNING_RATE:-auto}
+      # Encoder 学习率；auto 时依次回退：FT_TRAIN_LEARNING_RATE -> 档位默认（turbo: 2e-4，deep_decoder: 1e-4）。
+      FT_LR_ENCODER: ${FT_LR_ENCODER:-auto}
+      # Decoder 顶层学习率；auto 时依次回退：FT_TRAIN_LEARNING_RATE -> 档位默认（turbo: 1.5e-4，deep_decoder: 1.5e-5）。
+      FT_LR_DECODER_TOP: ${FT_LR_DECODER_TOP:-auto}
+      # Decoder 底层学习率；auto 时依次回退：FT_LR_DECODER_TOP / FT_TRAIN_LEARNING_RATE -> 档位默认（turbo 与顶层相同，deep_decoder: 5e-6）。
+      FT_LR_DECODER_LOW: ${FT_LR_DECODER_LOW:-auto}
+      # AdamW 优化器的权重衰减系数（默认 0.01）。
+      FT_WEIGHT_DECAY: ${FT_WEIGHT_DECAY:-0.01}
+      # 验证策略：steps（按步数验证，默认）/ epoch（每轮验证）/ no（不做验证）。
+      # 仅当数据集中存在 validation 且该值不为 no 时才真正开启验证。
+      FT_EVAL_STRATEGY: ${FT_EVAL_STRATEGY:-steps}
+      # 最多保留的 checkpoint 数量（开启验证时默认 10，无验证集时默认不限；设为 0/none 表示不限）。
+      # 开启验证时按验证 WER 质量淘汰较差的 checkpoint，并保护最优模型与最新步数 checkpoint。
+      FT_SAVE_TOTAL_LIMIT: ${FT_SAVE_TOTAL_LIMIT:-10}
+      # 是否在“训练正常结束时”自动加载验证集 WER 最低的 checkpoint（true/false，默认 true）。
+      # 注意：仅在结束时回载最优模型，训练中途不会回退；例如 step 128 比 256 效果好，257 步仍从 256 继续训练。
+      # 生效前提：存在验证集、FT_EVAL_STRATEGY=steps 且 FT_SAVE_STEPS 是 FT_EVAL_STEPS 的整数倍。
+      FT_LOAD_BEST_MODEL_AT_END: ${FT_LOAD_BEST_MODEL_AT_END:-true}
+      # 是否启用 FP16 混合精度训练（true/false，默认 true），开启可省显存并加速训练。
       FT_FP16: ${FT_FP16:-true}
-      FT_NUM_TRAIN_EPOCHS: ${FT_NUM_TRAIN_EPOCHS:-6}
+      # 单张显卡（单个训练进程）的 batch size（默认 16）；等效全局 batch = 该值 × GPU 卡数 × 梯度累积步数。
       FT_TRAIN_BATCH_SIZE: ${FT_TRAIN_BATCH_SIZE:-16}
+      # 梯度累积步数（默认 12），累积满指定步数后才更新一次模型参数。
       FT_GRADIENT_ACCUMULATION_STEPS: ${FT_GRADIENT_ACCUMULATION_STEPS:-12}
-      FT_TRAIN_LEARNING_RATE: ${FT_TRAIN_LEARNING_RATE:-1e-6}
+      # 最大训练步数（默认 -1 表示不按步数限制、按 epoch 训练）；设为大于 0 的整数时优先于训练轮数生效。
       FT_MAX_STEPS: ${FT_MAX_STEPS:--1}
+      # 每隔多少训练步保存一次 checkpoint（默认 128）。
       FT_SAVE_STEPS: ${FT_SAVE_STEPS:-128}
+      # 每隔多少训练步执行一次验证（默认 128，仅在 FT_EVAL_STRATEGY=steps 时生效）。
       FT_EVAL_STEPS: ${FT_EVAL_STEPS:-128}
+      # 验证时单张显卡的 batch size（默认 4），验证包含 generate 解码，显存占用通常高于纯前向。
       FT_EVAL_BATCH_SIZE: ${FT_EVAL_BATCH_SIZE:-4}
+      # 验证生成文本（计算 WER/CER）时的 beam search 束宽（默认 1，即贪心解码；越大越慢）。
       FT_GENERATION_NUM_BEAMS: ${FT_GENERATION_NUM_BEAMS:-1}
-      FT_LANGUAGE: ${FT_LANGUAGE:-ar}
-      FT_LOGGING_STEPS: ${FT_LOGGING_STEPS:-10}
+      # 验证/推理生成时是否在 generation_config 中设置 no_timestamps=True 以抑制时间戳 token（true/false，默认 true）。
+      # 不影响训练标签本身是否包含时间戳（训练标签由离线数据每条样本的 has_timestamps/segments 决定）。
+      FT_NO_TIMESTAMPS: ${FT_NO_TIMESTAMPS:-true}
+      # 离线数据预处理的并行进程数（默认 8），用于 datasets.map 和并行 save_to_disk。
+      # 设为 1 强制单进程；数据集过小（不足 batch_size）时自动回退单进程。多进程时内部 BLAS/OMP 线程自动限制为 1。
+      FT_PREPROCESS_NUM_PROC: ${FT_PREPROCESS_NUM_PROC:-8}
+      # 离线预处理每次传给批处理函数（标签编码 + 批量提取 log-mel 特征）的样本批大小（默认 64）。
+      FT_PREPROCESS_BATCH_SIZE: ${FT_PREPROCESS_BATCH_SIZE:-64}
+      # 离线预处理 datasets.map 写入 Arrow 缓存时的 writer_batch_size（默认 128，代码会保证不小于 FT_PREPROCESS_BATCH_SIZE）。
+      FT_PREPROCESS_WRITER_BATCH_SIZE: ${FT_PREPROCESS_WRITER_BATCH_SIZE:-128}
+      # 每隔多少训练步打印并记录一次训练日志（loss、grad_norm、分层学习率等，默认 1）。
+      FT_LOGGING_STEPS: ${FT_LOGGING_STEPS:-1}
       RESUME_FROM_CHECKPOINT: ${RESUME_FROM_CHECKPOINT:-}
     command: >-
       bash -lc 'source /home/conda/etc/profile.d/conda.sh && conda activate ftenv &&
@@ -90,6 +139,9 @@ services:
     environment:
       <<: *diting-environment
       PYTHONUNBUFFERED: "1"
+      # 后处理合并 LoRA 时是否只合并最优 checkpoint（true/false，默认 false）：
+      # true 时只合并训练记录中的 best_checkpoint（无则取 final_checkpoint）；false 时遍历合并输出目录下所有 checkpoint-* 子目录。
+      FT_MERGE_ONLY_BEST: ${FT_MERGE_ONLY_BEST:-false}
     depends_on:
       train:
         condition: service_completed_successfully

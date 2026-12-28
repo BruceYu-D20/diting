@@ -42,14 +42,27 @@ def load_data(config, load_script_path):
             # 1. 将datadict里的dataset取出
             user_ds = concatenate_datasets(list(user_ds.values()))
             
-            # 2. 切分数据集
-            train_test_split = user_ds.train_test_split(test_size=0.1, shuffle=True, seed=42)
-        
+            # 2. 切分数据集为 train / validation / test (0.9 / 0.05 / 0.05)
+            first_split = user_ds.train_test_split(test_size=0.1, shuffle=True, seed=42)
+            holdout_ds = first_split['test']
+            if len(holdout_ds) < 2:
+                raise ValueError(
+                    f"数据集样本数过少（total={len(user_ds)}, holdout={len(holdout_ds)}），"
+                    "无法按 0.9/0.05/0.05 切分为 train/validation/test。"
+                )
+            second_split = holdout_ds.train_test_split(test_size=0.5, shuffle=True, seed=42)
+
             # 3. 创建 DatasetDict 对象
             dataset_dict = DatasetDict({
-                'train': train_test_split['train'],
-                'test': train_test_split['test']
+                'train': first_split['train'],
+                'validation': second_split['train'],
+                'test': second_split['test'],
             })
+            print(
+                f"数据集切分完成: train={len(dataset_dict['train'])}, "
+                f"validation={len(dataset_dict['validation'])}, "
+                f"test={len(dataset_dict['test'])}"
+            )
             
             # 拼接save_path路径，save_path/20240101
             if not os.path.exists(save_path):

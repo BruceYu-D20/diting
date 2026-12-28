@@ -28,7 +28,6 @@ def load_diting_with_runtime_stubs():
     )
     module = importlib.util.module_from_spec(spec)
     stubs = {
-        "core.ft": MagicMock(),
         "core.merge_model": MagicMock(),
         "core.ct2_whisper": MagicMock(),
         "core.ft_multi_gpu": MagicMock(),
@@ -114,7 +113,11 @@ class TrainingStateTest(unittest.TestCase):
 class ConfigurationTest(unittest.TestCase):
     def test_model_metrics_and_datasets_come_only_from_core_yaml(self):
         configured_datasets = [
-            {"name": "/data1/diting/fleurs_hf", "split": ["test"]}
+            {
+                "name": "/data1/diting/fleurs_hf",
+                "train_split": ["train"],
+                "val_split": ["validation"],
+            }
         ]
         with patch.dict(
             os.environ,
@@ -148,18 +151,76 @@ class ConfigurationTest(unittest.TestCase):
     def test_fleurs_columns_are_normalized_for_preprocessing(self):
         from data_process.concatenate_data_process import concatenate_data_process
 
+        class FakeSplit:
+            def __init__(self):
+                self.columns = ["audio", "transcription", "lang_id"]
+                self.locale = None
+                self.features = {
+                    "lang_id": type(
+                        "LangIdFeature",
+                        (),
+                        {"int2str": lambda self, ids: ["ar"] * len(ids)},
+                    )()
+                }
+
+            @property
+            def column_names(self):
+                return self.columns
+
+            def __len__(self):
+                return 2
+
+            def __getitem__(self, key):
+                if key == "lang_id":
+                    return [0, 0]
+                if isinstance(key, int):
+                    return {"sentence": "مرحبا", "locale": self.locale}
+                return None
+
+            def rename_column(self, old_name, new_name):
+                self.columns = [
+                    new_name if name == old_name else name for name in self.columns
+                ]
+                return self
+
+            def add_column(self, name, values):
+                self.columns.append(name)
+                self.locale = values[0]
+                return self
+
+            def cast_column(self, *args, **kwargs):
+                return self
+
+            def select_columns(self, columns):
+                self.columns = list(columns)
+                return self
+
+        fake_split = FakeSplit()
         dataset_path = Path(__file__).resolve().parent.parent / "fleurs_hf"
         config = {
-            "dataset_paths": [{"name": str(dataset_path), "split": ["test"]}]
+            "dataset_paths": [
+                {
+                    "name": str(dataset_path),
+                    "train_split": ["train"],
+                    "val_split": ["validation"],
+                }
+            ]
         }
         with patch(
             "data_process.concatenate_data_process.parse_core_config",
             return_value=config,
+        ), patch(
+            "data_process.concatenate_data_process.load_from_disk",
+            return_value={"train": fake_split, "validation": fake_split},
+        ), patch(
+            "data_process.concatenate_data_process.concatenate_datasets",
+            side_effect=lambda items: items[0],
         ):
             dataset = concatenate_data_process().fetch_data()["train"]
 
-        self.assertEqual(len(dataset), 428)
+        self.assertEqual(len(dataset), 2)
         self.assertEqual(dataset.column_names, ["audio", "sentence", "locale"])
+        self.assertEqual(dataset[0]["sentence"], "مرحبا")
         self.assertEqual(dataset[0]["locale"], "ar")
 
 
@@ -177,7 +238,7 @@ class TrainingConfigurationTest(unittest.TestCase):
                 "FT_NUM_TRAIN_EPOCHS": "7",
             },
             clear=False,
-        ), patch.object(ft_multi_gpu, "Seq2SeqTrainer", return_value=trainer_instance) as trainer_cls, patch.object(
+        ), patch.object(ft_multi_gpu, "AdaptiveWhisperTrainer", return_value=trainer_instance) as trainer_cls, patch.object(
             ft_multi_gpu, "SummaryWriter"
         ):
             result = ft_multi_gpu.create_trainer(
@@ -272,7 +333,7 @@ class TrainingConfigurationTest(unittest.TestCase):
             ["diting.py", "--run", "ft", "--resume_from_checkpoint", "/tmp/checkpoint-2"],
         ):
             parsed = diting.parse_args()
-        self.assertEqual(parsed[3], "/tmp/checkpoint-2")
+        self.assertEqual(parsed[2], "/tmp/checkpoint-2")
 
     def test_zero_resume_uses_existing_task_and_starts_from_base(self):
         diting = load_diting_with_runtime_stubs()
@@ -433,18 +494,50 @@ class ComposeConfigurationTest(unittest.TestCase):
             "HF_DATASETS_OFFLINE",
             "TOKENIZERS_PARALLELISM",
             "PYTHONPATH",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "KMP_BLOCKTIME",
+            "FT_LORA_R",
+            "FT_LORA_ALPHA",
+            "FT_LORA_DROPOUT",
+            "FT_LORA_TARGET_MODULES",
+            "FT_LORA_EXCLUDE_MODULES",
+            "FT_PROFILE",
+            "FT_DECODER_TOP_LAYERS",
             "FT_LOAD_IN_8BIT",
             "FT_FP16",
             "FT_NUM_TRAIN_EPOCHS",
-            "FT_MAX_STEPS",
-            "FT_SAVE_STEPS",
-            "FT_LOGGING_STEPS",
             "FT_TRAIN_BATCH_SIZE",
             "FT_GRADIENT_ACCUMULATION_STEPS",
+            "FT_TRAIN_LEARNING_RATE",
+            "FT_LR_ENCODER",
+            "FT_LR_DECODER_TOP",
+            "FT_LR_DECODER_LOW",
+            "FT_WEIGHT_DECAY",
+            "FT_EVAL_STRATEGY",
+            "FT_SAVE_TOTAL_LIMIT",
+            "FT_LOAD_BEST_MODEL_AT_END",
+            "FT_MAX_STEPS",
+            "FT_SAVE_STEPS",
+            "FT_EVAL_STEPS",
+            "FT_EVAL_BATCH_SIZE",
+            "FT_GENERATION_NUM_BEAMS",
+            "FT_NO_TIMESTAMPS",
+            "FT_PREPROCESS_NUM_PROC",
+            "FT_PREPROCESS_BATCH_SIZE",
+            "FT_PREPROCESS_WRITER_BATCH_SIZE",
+            "FT_LOGGING_STEPS",
             "RESUME_FROM_CHECKPOINT",
         }
         self.assertEqual(expected_environment, set(train["environment"]))
-        self.assertEqual("${DITING_IMAGE:-bigdata-env:c128}", train["image"])
+        self.assertEqual(
+            "${DITING_IMAGE:-ftenv:cuda128_fw121_devel}", train["image"]
+        )
+        self.assertEqual(
+            "${FT_LOAD_IN_8BIT:-false}", train["environment"]["FT_LOAD_IN_8BIT"]
+        )
         self.assertIn('resume_args="--resume_from_checkpoint $$RESUME_FROM_CHECKPOINT"', train["command"])
         self.assertIn("diting.py --run ft $$resume_args", train["command"])
 
@@ -455,6 +548,7 @@ class ComposeConfigurationTest(unittest.TestCase):
             "/data1/diting:/data1/diting",
             "/data1/asr_datasets:/data1/asr_datasets",
             "/data1/metrics:/data1/metrics",
+            "/data1/whisper-model:/data1/whisper-model",
         ]
         for service_name in ("train", "postprocess"):
             service = compose["services"][service_name]

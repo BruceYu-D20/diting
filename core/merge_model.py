@@ -5,7 +5,7 @@ from transformers import WhisperForConditionalGeneration, WhisperTokenizer
 import os
 import shutil
 import torch
-from util.utils import path_with_datesuffix
+from util.utils import path_with_datesuffix, read_training_success
 from tqdm import tqdm
 
 '''
@@ -68,6 +68,15 @@ def merge_peft_model(paths: dict, checkpoint_abspath: str):
     return save_abspath
 
 def main(paths: dict):
+    only_best = os.getenv("FT_MERGE_ONLY_BEST", "false").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+    if only_best:
+        state = read_training_success(paths)
+        target_ckpt = state.get("best_checkpoint") or state["final_checkpoint"]
+        merge_peft_model(paths, target_ckpt)
+        return
+
     for peft_id in tqdm(sorted(os.listdir(paths['MODEL_OUT_DIR']))):
         checkpoint_abspath = os.path.join(paths['MODEL_OUT_DIR'], peft_id)
         if os.path.isdir(checkpoint_abspath):

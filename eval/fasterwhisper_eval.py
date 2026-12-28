@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 from datasets import load_dataset, load_from_disk
 from tqdm import tqdm
-import evaluate
 from faster_whisper import WhisperModel, BatchedInferencePipeline
 from multiprocessing import Pool
 import multiprocessing as mp
@@ -17,6 +16,24 @@ _current_file_name = os.path.basename(__file__)
 # 每处理多少条样本输出一次进度
 PROGRESS_INTERVAL = 100
 
+
+class _LazyEvaluateLoader:
+    @staticmethod
+    def load(*args, **kwargs):
+        import evaluate
+        return evaluate.load(*args, **kwargs)
+
+
+evaluate = _LazyEvaluateLoader()
+
+
+def _safe_compute_metric(metric, predictions, references):
+    preds, refs = filter_nonempty_references(predictions, references)
+    if not refs:
+        return 0.0
+    return metric.compute(predictions=preds, references=refs)
+
+
 '''
 微调后生成的faster-whisper模型
 用于评估训练后模型的错误率
@@ -24,6 +41,12 @@ PROGRESS_INTERVAL = 100
 def process_checkpoint(gpu_id: int, checkpoint_dir, paths: dict, log_file: str, eval_config, model_id: str):
     # print(f'接收到的gpu {gpu_id}, checkpoint dir: {checkpoint_dir}')
     # os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)  # 限制进程到指定 GPU
+
+    beam_size = int(eval_config.get("beam_size", 5))
+    batch_size = int(eval_config.get("batch_size", 16))
+    temperature = float(eval_config.get("temperature", 0.0))
+    repetition_penalty = float(eval_config.get("repetition_penalty", 1.05))
+    chunk_length = int(eval_config.get("chunk_length", 16))
 
     datapaths_eval_result = []
 
@@ -57,6 +80,8 @@ def process_checkpoint(gpu_id: int, checkpoint_dir, paths: dict, log_file: str, 
         test_ds = load_from_disk(data_path)[data_split]
 
         # 存储预测结果和实际结果，用于cer计算
+        predictions_eval_norm = []
+        references_eval_norm = []
         predictions_remove_ad = []
         references_remove_ad = []
         predictions_with_ad = []
@@ -80,19 +105,23 @@ def process_checkpoint(gpu_id: int, checkpoint_dir, paths: dict, log_file: str, 
                 segments, info = batched_model.transcribe(
                     audio = audio,
                     language=language,
-                    beam_size=5,
-                    batch_size=16,
+                    beam_size=beam_size,
+                    batch_size=batch_size,
                     word_timestamps=True,
                     vad_filter=True,
-                    temperature=0.8,
-                    chunk_length=16,
-                    repetition_penalty=2,
+                    temperature=temperature,
+                    chunk_length=chunk_length,
+                    repetition_penalty=repetition_penalty,
                 )
                 prediction_with_ad = "".join(segment.text for segment in segments)
                 reference_with_ad = sample['sentence']
+                prediction_eval_norm = normalize_arabic_for_eval(prediction_with_ad)
+                reference_eval_norm = normalize_arabic_for_eval(reference_with_ad)
                 prediction_remove_ad = normalize_arabic_text(prediction_with_ad)
                 reference_remove_ad = normalize_arabic_text(reference_with_ad)
 
+                predictions_eval_norm.append(prediction_eval_norm)
+                references_eval_norm.append(reference_eval_norm)
                 predictions_remove_ad.append(prediction_remove_ad)
                 references_remove_ad.append(reference_remove_ad)
                 predictions_with_ad.append(prediction_with_ad)
@@ -104,12 +133,14 @@ def process_checkpoint(gpu_id: int, checkpoint_dir, paths: dict, log_file: str, 
         # 测评
         metric_wer = evaluate.load(os.path.join(paths['METRICS_PATH'], "wer"))
         metric_cer = evaluate.load(os.path.join(paths['METRICS_PATH'], "cer"))
-        wer_remove_ad = metric_wer.compute(predictions=predictions_remove_ad, references=references_remove_ad)
-        cer_remove_ad = metric_cer.compute(predictions=predictions_remove_ad, references=references_remove_ad)
-        wer_with_ad = metric_wer.compute(predictions=predictions_with_ad, references=references_with_ad)
-        cer_with_ad = metric_cer.compute(predictions=predictions_with_ad, references=references_with_ad)
+        wer_eval_norm = _safe_compute_metric(metric_wer, predictions_eval_norm, references_eval_norm)
+        cer_eval_norm = _safe_compute_metric(metric_cer, predictions_eval_norm, references_eval_norm)
+        wer_remove_ad = _safe_compute_metric(metric_wer, predictions_remove_ad, references_remove_ad)
+        cer_remove_ad = _safe_compute_metric(metric_cer, predictions_remove_ad, references_remove_ad)
+        wer_with_ad = _safe_compute_metric(metric_wer, predictions_with_ad, references_with_ad)
+        cer_with_ad = _safe_compute_metric(metric_cer, predictions_with_ad, references_with_ad)
 
-        output_info = f'DataPath: {data_path}, Split: {data_split}, Model {checkpoint_dir} -- WER去标符: {wer_remove_ad}, CER去标符: {cer_remove_ad} -- WER带标符: {wer_with_ad}, CER带标符: {cer_with_ad}'
+        output_info = f'DataPath: {data_path}, Split: {data_split}, Model {checkpoint_dir} -- WER标准归一化: {wer_eval_norm}, CER标准归一化: {cer_eval_norm} -- WER去标符: {wer_remove_ad}, CER去标符: {cer_remove_ad} -- WER带标符: {wer_with_ad}, CER带标符: {cer_with_ad}'
         print(output_info)
         with open(log_file, "a") as f:
             f.write(output_info + '\n') 

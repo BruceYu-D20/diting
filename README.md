@@ -192,7 +192,7 @@ text： 语音对应的文本内容
 - 数据转换脚本：`tools/change_audio2array.py`。
 - 实际数据加载与字段生成逻辑：`data_process/load_data.py`。
 
-转换后的数据集包含 `id/path/audio/sentence/locale` 字段，文本会执行统一归一化（NFKC、去 tatweel、去 harakat、空白压缩）。各语种数据合并后，使用固定随机种子 42 按 90% `train`、10% `test` 划分，并保存到对应语种的 `save_path`。
+转换后的数据集包含 `id/path/audio/sentence/locale` 字段，文本会执行统一归一化（NFKC、去 tatweel、去 harakat、空白压缩）。各语种数据合并后，使用固定随机种子 42 按 90% `train`、5% `validation`、5% `test` 划分，并保存到对应语种的 `save_path`。
 
 ***重要：请查验下面两点事项后，再进行 2.4.1 的转换操作***
 
@@ -614,7 +614,7 @@ python diting.py --run eval --model_id 0
 
 获取验证数据的两种方式：
 
-- 在数据准备阶段划分训练集和验证集。当前音频转换工具按 90% `train`、10% `test` 划分，但训练主流程只读取 `core/core.yaml` 配置的训练 split，不会自动使用测试 split 做 eval。
+- 在数据准备阶段划分训练集、验证集和测试集。当前音频转换工具按 90% `train`、5% `validation`、5% `test` 划分，训练时在 `core/core.yaml` 中按需配置 `train_split` 和 `val_split`。
 - **使用固定验证数据集。验证仅用于准确率计算，保持数据和 split 不变，便于与历史模型比较。**
 
 验证脚本通过 `load_from_disk(...)[split]` 加载 `eval/eval.yaml` 指定的数据集和 split。

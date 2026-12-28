@@ -107,38 +107,176 @@ class TensorBoardWerCallback(TrainerCallback):
         self.tb_writer.add_scalar('train/wer', eval_wer, state.global_step)
         self.tb_writer.add_scalar('train/cer', eval_cer, state.global_step)
 
-class TrainingProgressCallback(TrainerCallback):
-    def on_step_end(self, args, state, control, **kwargs):
-        if state.is_local_process_zero:
-            current_step = state.global_step
-            total_steps = state.max_steps
-            epoch = state.epoch
-            if total_steps > 0:
-                progress_percentage = (current_step / total_steps) * 100
-                logger.info(f"FINETUNE PROCESS: Epoch: {epoch}  Step: {current_step}/{total_steps} ({progress_percentage:.2f}%)")
+def format_log_line(state, tag: str, detail: str) -> str:
+    ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    epoch = float(state.epoch) if state.epoch is not None else 0.0
+    step = int(state.global_step or 0)
+    total = int(state.max_steps or 0)
+    width = max(5, len(str(total))) if total > 0 else 5
+    if total > 0:
+        pct = (step / total) * 100.0
+        step_col = f"Step {step:0{width}d}/{total:0{width}d} ({pct:6.2f}%)"
+    else:
+        step_col = f"Step {step:0{width}d}/?"
+    tag_col = f"[{tag}]".ljust(7)
+    return f"{ts} | Ep {epoch:.2f} | {step_col} | {tag_col} {detail}"
 
-    def on_log(self, args, state, control, logs=None, **kwargs):
-        if state.is_local_process_zero and logs:
-            if 'loss' in logs and 'learning_rate' in logs:
-                logger.info(f"STEP {state.global_step}: 损失 = {logs['loss']} 学习率 = {logs['learning_rate']}")
-            elif 'loss' in logs:
-                logger.info(f"STEP {state.global_step}: 损失 = {logs['loss']}")
-            elif 'learning_rate' in logs:
-                logger.info(f"STEP {state.global_step}: 学习率 = {logs['learning_rate']}")
+
+def _extract_group_lrs(optimizer, profile_cfg=None):
+    if optimizer is None or not hasattr(optimizer, "param_groups"):
+        return []
+    is_turbo = isinstance(profile_cfg, dict) and profile_cfg.get("profile") == "turbo"
+    tier_lrs = {}
+    for group in optimizer.param_groups:
+        lr = group.get("lr")
+        if lr is None:
+            continue
+        group_name = str(group.get("group_name", ""))
+        if group_name.startswith("encoder"):
+            tier_lrs.setdefault("lr_enc", lr)
+        elif group_name.startswith("decoder_top"):
+            tier_lrs.setdefault("lr_dec" if is_turbo else "lr_dec_top", lr)
+        elif group_name.startswith("decoder_low"):
+            tier_lrs.setdefault("lr_dec_low", lr)
+    order = ("lr_enc", "lr_dec", "lr_dec_top", "lr_dec_low")
+    return [(key, tier_lrs[key]) for key in order if key in tier_lrs]
+
+
+def _format_eta(elapsed_seconds: float, current_step: int, total_steps: int):
+    if current_step <= 0 or total_steps <= current_step or elapsed_seconds <= 0:
+        return None
+    remaining = int(elapsed_seconds * (total_steps - current_step) / current_step)
+    hours, rem = divmod(remaining, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{minutes:02d}m"
+    if minutes > 0:
+        return f"{minutes}m{seconds:02d}s"
+    return f"{seconds}s"
+
+
+class TrainingProgressCallback(TrainerCallback):
+    def __init__(self):
+        self.start_time = None
+        self.last_log_time = None
+        self.best_wer = None
+        self.best_step = None
+
+    def _get_profile_cfg(self, kwargs):
+        model = kwargs.get("model")
+        if model is None:
+            return None
+        profile_cfg = getattr(model, "ft_profile_config", None)
+        return profile_cfg if isinstance(profile_cfg, dict) else None
 
     def on_train_begin(self, args, state, control, **kwargs):
         global start_time
         start_time = datetime.datetime.now()
+        self.start_time = start_time
+        self.last_log_time = start_time
+        if not state.is_local_process_zero:
+            return
+
+        profile_cfg = self._get_profile_cfg(kwargs)
+        parts = []
+        if profile_cfg:
+            parts.append(f"profile={profile_cfg['profile']}")
+        parts.append(f"epochs={args.num_train_epochs}")
+        if state.max_steps and state.max_steps > 0:
+            parts.append(f"max_steps={state.max_steps}")
+        if profile_cfg:
+            parts.append(f"lr_enc={profile_cfg['lr_encoder']:.2e}")
+            if profile_cfg["profile"] == "turbo":
+                parts.append(f"lr_dec={profile_cfg['lr_decoder_top']:.2e}")
+            else:
+                parts.append(f"lr_dec_top={profile_cfg['lr_decoder_top']:.2e}")
+                parts.append(f"lr_dec_low={profile_cfg['lr_decoder_low']:.2e}")
+        else:
+            parts.append(f"lr={args.learning_rate:.2e}")
+        load_in_8bit = os.getenv("FT_LOAD_IN_8BIT", "false").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
+        parts.append(f"load_in_8bit={load_in_8bit}")
+        logger.info(format_log_line(state, "START", " ".join(parts)))
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if not (state.is_local_process_zero and logs):
+            return
+
+        now = datetime.datetime.now()
+        profile_cfg = self._get_profile_cfg(kwargs)
+        optimizer = kwargs.get("optimizer")
+
+        # 1) Eval 日志
+        if "eval_loss" in logs or "eval_wer" in logs or "eval_cer" in logs:
+            parts = []
+            if "eval_loss" in logs:
+                parts.append(f"loss={float(logs['eval_loss']):.4f}")
+            best_tag = None
+            if "eval_wer" in logs:
+                wer = float(logs["eval_wer"])
+                parts.append(f"wer={wer * 100:.2f}%")
+                is_new_best = self.best_wer is None or wer < self.best_wer
+                if is_new_best:
+                    self.best_wer = wer
+                    self.best_step = state.global_step
+                best_tag = f"best={self.best_wer * 100:.2f}%@{self.best_step}"
+                if is_new_best:
+                    best_tag += " ★NEW"
+            if "eval_cer" in logs:
+                parts.append(f"cer={float(logs['eval_cer']) * 100:.2f}%")
+            if best_tag is not None:
+                parts.append(best_tag)
+            if "eval_runtime" in logs:
+                parts.append(f"time={float(logs['eval_runtime']):.1f}s")
+            logger.info(format_log_line(state, "EVAL", " ".join(parts)))
+            self.last_log_time = now
+            return
+
+        # 2) Train 单步/周期日志
+        if "loss" in logs:
+            parts = [f"loss={float(logs['loss']):.4f}"]
+            if "grad_norm" in logs:
+                parts.append(f"grad={float(logs['grad_norm']):.3f}")
+
+            group_lrs = _extract_group_lrs(optimizer, profile_cfg)
+            if group_lrs:
+                for label, lr_val in group_lrs:
+                    parts.append(f"{label}={float(lr_val):.2e}")
+            elif "learning_rate" in logs:
+                parts.append(f"lr={float(logs['learning_rate']):.2e}")
+
+            if self.last_log_time is not None:
+                step_dt = (now - self.last_log_time).total_seconds()
+                if step_dt >= 0:
+                    parts.append(f"step_time={step_dt:.1f}s")
+            if self.start_time is not None and state.max_steps and state.max_steps > 0:
+                elapsed = (now - self.start_time).total_seconds()
+                eta = _format_eta(elapsed, state.global_step, state.max_steps)
+                if eta:
+                    parts.append(f"eta={eta}")
+
+            logger.info(format_log_line(state, "TRAIN", " ".join(parts)))
+            self.last_log_time = now
+
+    def on_save(self, args, state, control, **kwargs):
         if state.is_local_process_zero:
-            logger.info(f"FINETUNE PROCESS START: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
+            logger.info(format_log_line(state, "SAVE", f"checkpoint-{state.global_step}"))
 
     def on_train_end(self, args, state, control, **kwargs):
         global end_time
         end_time = datetime.datetime.now()
-        if state.is_local_process_zero:
-            logger.info(f"FINETUNE PROCESS END: {end_time.strftime('%Y-%m-%d %H:%M:%S')}")
-            duration = end_time - start_time
-            logger.info(f"FINETUNE PROCESS TOTAL DURATION: {str(duration)}")
+        if not state.is_local_process_zero:
+            return
+        total_duration = str(end_time - self.start_time).split(".")[0] if self.start_time else "unknown"
+        parts = [f"total={total_duration}"]
+        if self.best_wer is not None:
+            parts.append(f"best={self.best_wer * 100:.2f}%")
+        if self.best_step is not None:
+            parts.append(f"best_ckpt=checkpoint-{self.best_step}")
+        elif getattr(state, "best_model_checkpoint", None):
+            parts.append(f"best_ckpt={os.path.basename(str(state.best_model_checkpoint))}")
+        logger.info(format_log_line(state, "END", " ".join(parts)))
 
 def setup_logging(ft_log_path):
     global log_file_handler
@@ -161,8 +299,8 @@ def setup_logging(ft_log_path):
     console_handler = logging.StreamHandler()
     console_handler.setLevel(logging.INFO)
 
-    # 创建格式化器
-    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+    # 创建格式化器（行格式已包含服务器时间与分栏，避免重复时间戳前缀）
+    formatter = logging.Formatter('%(message)s')
     log_file_handler.setFormatter(formatter)
     console_handler.setFormatter(formatter)
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import csv
+import json
 import uuid
 import subprocess
 import shutil
@@ -30,22 +31,113 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from util.utils import normalize_arabic_text
+from util.utils import normalize_arabic_text, sanitize_and_quantize_segments
 
 # --- 配置 ---
 AUDIO_LAUNG = 'ar'
-OUTPUT_DATE = "20260630"  # 硬编码的输出日期目录名
+OUTPUT_DATE = "20260710"  # 硬编码的输出日期目录名
 # CSV 第一列路径前缀,最后会拼成/data1/asr_datasets_origin/cus_0601/{AUDIO_LAUNG}/{OUTPUT_DATE}/小文件名字
-CSV_PATH_PREFIX = "/data1/asr_datasets_origin/cus_0601"
-
+CSV_PATH_PREFIX = "/data1/asr_datasets_origin/cus_0710"
 
 def srt_time_to_ffmpeg(srt_time: str) -> str:
     """将 SRT 时间格式 (HH:MM:SS,mmm) 转为 ffmpeg 可用格式 (HH:MM:SS.mmm)"""
     return srt_time.replace(",", ".")
 
+def srt_time_to_seconds(srt_time) -> float:
+    if isinstance(srt_time, (int, float)):
+        return float(srt_time)
+    normalized = str(srt_time).strip().replace(",", ".")
+    parts = normalized.split(":")
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+        return float(hours) * 3600.0 + float(minutes) * 60.0 + float(seconds)
+    return float(normalized)
+
+
+def seconds_to_ffmpeg_time(seconds: float) -> str:
+    total_ms = int(round(max(0.0, float(seconds)) * 1000))
+    hours, remainder = divmod(total_ms, 3600000)
+    minutes, remainder = divmod(remainder, 60000)
+    secs, millis = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
+
+
+def group_srt_segments(segments: list[dict], min_duration: float = 15.0, max_duration: float = 28.0) -> list[dict]:
+    effective_max = min(float(max_duration), 30.0)
+    valid_segments = []
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        text = normalize_arabic_text(seg.get("text", ""))
+        if not text:
+            continue
+        try:
+            seg_start = srt_time_to_seconds(seg["start"])
+            seg_end = srt_time_to_seconds(seg["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        duration = seg_end - seg_start
+        if duration <= 0 or duration > effective_max:
+            continue
+        valid_segments.append((seg_start, seg_end, text))
+
+    windows = []
+
+    def _flush(window_items):
+        if not window_items:
+            return
+        window_start = window_items[0][0]
+        window_end = window_items[-1][1]
+        rel_segments = [
+            {
+                "start": start - window_start,
+                "end": end - window_start,
+                "text": text,
+            }
+            for start, end, text in window_items
+        ]
+        rel_cleaned = sanitize_and_quantize_segments(
+            rel_segments, max_duration=min(30.0, window_end - window_start)
+        )
+        if not rel_cleaned:
+            return
+        windows.append({
+            "window_start": round(window_start, 3),
+            "window_end": round(window_end, 3),
+            "duration": round(window_end - window_start, 3),
+            "sentence": " ".join(s["text"] for s in rel_cleaned),
+            "segments": rel_cleaned,
+        })
+
+    current_window = []
+    current_window_start = None
+    for seg_start, seg_end, text in valid_segments:
+        if not current_window:
+            current_window = [(seg_start, seg_end, text)]
+            current_window_start = seg_start
+        elif seg_end - current_window_start <= effective_max:
+            current_window.append((seg_start, seg_end, text))
+        else:
+            _flush(current_window)
+            current_window = [(seg_start, seg_end, text)]
+            current_window_start = seg_start
+    _flush(current_window)
+    return windows
+
+_SRT_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_SRT_SPEAKER_MARKER_RE = re.compile(r"(?:>{2,}|^\s*>\s*)")
+_SRT_BRACKET_NOTE_RE = re.compile(r"\[[^\]]*\]")
+_SRT_MUSIC_NOTE_RE = re.compile(r"[♪♫♬]+")
+
+
 def normalize_sentence(text):
     if text is None:
-        text = ""
+        return ""
+    text = str(text)
+    text = _SRT_HTML_TAG_RE.sub(" ", text)
+    text = _SRT_SPEAKER_MARKER_RE.sub(" ", text)
+    text = _SRT_BRACKET_NOTE_RE.sub(" ", text)
+    text = _SRT_MUSIC_NOTE_RE.sub(" ", text)
     return normalize_arabic_text(text)
 
 def parse_srt(srt_path: str) -> list[dict]:
@@ -87,12 +179,17 @@ def parse_srt(srt_path: str) -> list[dict]:
         if not time_match:
             continue
 
+        cleaned_lines = [normalize_sentence(t) for t in text_lines if t.strip()]
+        cleaned_text = " ".join(part for part in cleaned_lines if part)
+        if not cleaned_text:
+            continue
+
         segments.append(
             {
                 "index": int(index_line) if index_line.isdigit() else index_line,
                 "start": time_match.group(1),
                 "end": time_match.group(2),
-                "text": " ".join(normalize_sentence(t) for t in text_lines if t.strip()),
+                "text": cleaned_text,
             }
         )
 
@@ -160,16 +257,16 @@ def generate_uuid_filename() -> str:
     return uuid.uuid4().hex + ".wav"
 
 
-def main(input_file_path: str, output_path: str):
+def main(input_file_path: str, output_path: str, merge_timestamps: bool = False, min_duration: float = 15.0, max_duration: float = 28.0):
     """
     主流程：
 
     1. 遍历 input_file_path 下的所有子文件夹
     2. 在每个子文件夹中，按基础名匹配 .mp4 和 .srt 文件
     3. 将 MP4 转为 16000Hz 单声道 WAV
-    4. 按 SRT 字幕时间段切分音频
+    4. 按 SRT 字幕时间段切分音频（merge_timestamps=True 时按时间窗口合并切分）
     5. 切分的小音频用 UUID 命名，存入 output_path/ar/{OUTPUT_DATE}/
-    6. 生成 CSV 文件：output_path/ar/audio_{OUTPUT_DATE}_{OUTPUT_DATE}.csv
+    6. 默认生成 CSV；merge_timestamps=True 时生成 JSONL 标注
     """
 
     # --- 准备输出目录 ---
@@ -178,6 +275,9 @@ def main(input_file_path: str, output_path: str):
 
     csv_path = os.path.join(
         output_path, AUDIO_LAUNG, f"audio_{OUTPUT_DATE}_{OUTPUT_DATE}.csv"
+    )
+    jsonl_path = os.path.join(
+        output_path, AUDIO_LAUNG, f"audio_{OUTPUT_DATE}_{OUTPUT_DATE}.jsonl"
     )
 
     # 确保 ffmpeg 和 ffprobe 可用
@@ -225,6 +325,7 @@ def main(input_file_path: str, output_path: str):
 
     # --- 逐对处理 ---
     csv_rows = []
+    jsonl_rows = []
 
     for idx, (mp4_path, srt_path, subdir) in enumerate(all_pairs, start=1):
         base_name = os.path.splitext(os.path.basename(mp4_path))[0]
@@ -271,27 +372,58 @@ def main(input_file_path: str, output_path: str):
             print(f"  [ERROR] Failed to check sample rate: {e}", file=sys.stderr)
             # 继续处理，convert_mp4_to_wav 已经指定了 16000
 
-        # 4) 逐段切分
-        for seg in segments:
-            seg_filename = generate_uuid_filename()
-            seg_path = os.path.join(output_audio_dir, seg_filename)
+        # 4) 按单句或时间窗口切分
+        extracted_count = 0
+        if merge_timestamps:
+            windows = group_srt_segments(
+                segments, min_duration=min_duration, max_duration=max_duration
+            )
+            for w in windows:
+                seg_filename = generate_uuid_filename()
+                seg_path = os.path.join(output_audio_dir, seg_filename)
+                start_time = seconds_to_ffmpeg_time(w["window_start"])
+                end_time = seconds_to_ffmpeg_time(w["window_end"])
+                try:
+                    split_audio(temp_wav, start_time, end_time, seg_path)
+                except subprocess.CalledProcessError as e:
+                    print(
+                        f"  [ERROR] Failed to split window {start_time} --> {end_time} — {e.stderr}",
+                        file=sys.stderr,
+                    )
+                    if os.path.exists(seg_path):
+                        os.remove(seg_path)
+                    continue
+                csv_full_path = os.path.join(CSV_PATH_PREFIX, AUDIO_LAUNG, OUTPUT_DATE, seg_filename)
+                jsonl_rows.append({
+                    "path": csv_full_path,
+                    "sentence": w["sentence"],
+                    "locale": AUDIO_LAUNG,
+                    "has_timestamps": True,
+                    "segments": w["segments"],
+                })
+                extracted_count += 1
+        else:
+            for seg in segments:
+                seg_filename = generate_uuid_filename()
+                seg_path = os.path.join(output_audio_dir, seg_filename)
 
-            try:
-                split_audio(temp_wav, seg["start"], seg["end"], seg_path)
-            except subprocess.CalledProcessError as e:
-                print(
-                    f"  [ERROR] Failed to split segment {seg['index']}: "
-                    f"{seg['start']} --> {seg['end']} — {e.stderr}",
-                    file=sys.stderr,
-                )
-                # 尝试删除可能的不完整文件
-                if os.path.exists(seg_path):
-                    os.remove(seg_path)
-                continue
+                try:
+                    split_audio(temp_wav, seg["start"], seg["end"], seg_path)
+                except subprocess.CalledProcessError as e:
+                    print(
+                        f"  [ERROR] Failed to split segment {seg['index']}: "
+                        f"{seg['start']} --> {seg['end']} — {e.stderr}",
+                        file=sys.stderr,
+                    )
+                    # 尝试删除可能的不完整文件
+                    if os.path.exists(seg_path):
+                        os.remove(seg_path)
+                    continue
 
-            # CSV 行
-            csv_full_path = os.path.join(CSV_PATH_PREFIX, AUDIO_LAUNG, OUTPUT_DATE, seg_filename)
-            csv_rows.append((csv_full_path, seg["text"]))
+                # CSV 行
+                csv_full_path = os.path.join(CSV_PATH_PREFIX, AUDIO_LAUNG, OUTPUT_DATE, seg_filename)
+                csv_rows.append((csv_full_path, seg["text"]))
+                extracted_count += 1
 
         # 5) 清理临时 WAV
         try:
@@ -299,20 +431,32 @@ def main(input_file_path: str, output_path: str):
         except OSError:
             pass
 
-        print(f"  Done: {len(segments)} segments extracted.")
+        print(f"  Done: {extracted_count} segments extracted.")
 
-    # --- 写入 CSV ---
-    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
-    with open(csv_path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f, delimiter="\t")
-        for row in csv_rows:
-            writer.writerow(row)
+    # --- 写入标注文件 ---
+    if merge_timestamps:
+        os.makedirs(os.path.dirname(jsonl_path), exist_ok=True)
+        with open(jsonl_path, "w", encoding="utf-8") as f:
+            for row in jsonl_rows:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        total_count = len(jsonl_rows)
+        manifest_path = jsonl_path
+        manifest_label = "JSONL output"
+    else:
+        os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f, delimiter="\t")
+            for row in csv_rows:
+                writer.writerow(row)
+        total_count = len(csv_rows)
+        manifest_path = csv_path
+        manifest_label = "CSV output"
 
     print(f"\n{'='*60}")
     print(f"All done!")
-    print(f"  Total segments: {len(csv_rows)}")
+    print(f"  Total segments: {total_count}")
     print(f"  Audio output:   {output_audio_dir}")
-    print(f"  CSV output:     {csv_path}")
+    print(f"  {manifest_label}:     {manifest_path}")
 
 
 if __name__ == "__main__":
